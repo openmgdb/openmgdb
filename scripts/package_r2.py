@@ -20,6 +20,7 @@ OUT_DIR = ROOT / "dist/r2_core"
 ALLOWLIST = [
     ("ATTRIBUTION.md", "CC BY 4.0 / notices"),
     ("LICENSE", "MIT"),
+    ("THIRD_PARTY_LICENSES.md", "MIT / AFL-3.0 / CC BY 4.0 / CC0 notices"),
     ("data/manifest.json", "CC0 / build manifest"),
     ("data/eukprot/TCS.txt", "EukProt v3 TCS species list (CC BY 4.0)"),
     ("db/open_mgdb.duckdb", "CC BY 4.0 (derived from RefSeq PD + EukProt v3 TCS CC BY 4.0 + Pfam CC0)"),

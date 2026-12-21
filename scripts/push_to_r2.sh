@@ -37,6 +37,7 @@ echo "=== Uploading manifest.json, LICENSE, ATTRIBUTION.md, and LATEST.json ==="
 rclone copyto "$MANIFEST" "r2:${BUCKET}/core/${DB_VERSION}/manifest.json"
 rclone copyto "$ROOT/LICENSE" "r2:${BUCKET}/LICENSE"
 rclone copyto "$ROOT/ATTRIBUTION.md" "r2:${BUCKET}/ATTRIBUTION.md"
+rclone copyto "$ROOT/THIRD_PARTY_LICENSES.md" "r2:${BUCKET}/THIRD_PARTY_LICENSES.md"
 rclone copyto "$LATEST_JSON" "r2:${BUCKET}/LATEST.json"
 
 echo "=== R2 Upload Complete! ==="
