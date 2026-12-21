@@ -9,7 +9,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-ROOT = Path.home() / "src/open-mgdb"
+ROOT = Path.home() / "src/openmgdb"
 RAW = ROOT / "data/raw"
 GENOMES_DIR = ROOT / "data/genomes"
 GENOMES_DIR.mkdir(parents=True, exist_ok=True)

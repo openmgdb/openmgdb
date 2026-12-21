@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ingest downloaded RefSeq viral + prokaryotic + archaeal + eukaryotic genomes into open-mgdb.
+"""Ingest downloaded RefSeq viral + prokaryotic + archaeal + eukaryotic genomes into openmgdb.
 
 Builds:
   - db/contigs.fna.bgz (+ .fai, .gzi) for O(1) flanking DNA retrieval
@@ -30,7 +30,7 @@ from typing import Dict, List, Optional, Tuple
 
 import duckdb
 
-ROOT = Path.home() / "src/open-mgdb"
+ROOT = Path.home() / "src/openmgdb"
 DATA = ROOT / "data"
 DB_DIR = ROOT / "db"
 TMP_DIR = ROOT / "tmp/build"
@@ -969,7 +969,7 @@ def main():
     else:
         print("[STEP 8] Skipping full MMseqs2 k-mer index to preserve disk headroom.", flush=True)
 
-    print(f"[DONE] Entire open-mgdb build finished in {(time.time()-t_start)/60:.1f} min!", flush=True)
+    print(f"[DONE] Entire openmgdb build finished in {(time.time()-t_start)/60:.1f} min!", flush=True)
 
 if __name__ == "__main__":
     main()

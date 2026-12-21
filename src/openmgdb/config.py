@@ -26,8 +26,18 @@ class Settings:
     api_key: str | None
 
 
+def env(name: str, default: str | None = None) -> str | None:
+    """Read OPENMGDB_<name>, falling back to the legacy OPEN_MGDB_<name>."""
+    return os.environ.get(f"OPENMGDB_{name}", os.environ.get(f"OPEN_MGDB_{name}", default))
+
+
+def _default_root() -> Path:
+    new, legacy = Path.home() / "src/openmgdb", Path.home() / "src/open-mgdb"
+    return legacy if legacy.exists() and not new.exists() else new
+
+
 def load_settings() -> Settings:
-    root = Path(os.environ.get("OPEN_MGDB_ROOT", str(Path.home() / "src/open-mgdb"))).resolve()
+    root = Path(env("ROOT") or str(_default_root())).resolve()
     db_dir = root / "db"
     data_dir = root / "data"
     tmp_dir = root / "tmp/runtime"
@@ -47,7 +57,7 @@ def load_settings() -> Settings:
         foldseek_bfvd_db=data_dir / "structures/bfvd",
         foldseek_cath50_db=data_dir / "structures/cath50",
         foldseek_prostt5_dir=data_dir / "structures/prostt5",
-        search_threads=int(os.environ.get("OPEN_MGDB_SEARCH_THREADS", "16")),
-        blind_salt=os.environ.get("OPEN_MGDB_BLIND_SALT", "open-mgdb-blind-v1"),
-        api_key=os.environ.get("OPEN_MGDB_API_KEY") or None,
+        search_threads=int(env("SEARCH_THREADS", "16")),
+        blind_salt=env("BLIND_SALT", "open-mgdb-blind-v1"),
+        api_key=env("API_KEY") or None,
     )

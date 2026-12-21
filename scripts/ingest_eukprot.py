@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Incrementally ingest EukProt v3 TCS (196 diverse eukaryotes, CC BY 4.0) into open-mgdb.
+"""Incrementally ingest EukProt v3 TCS (196 diverse eukaryotes, CC BY 4.0) into openmgdb.
 
 Preserves all existing RefSeq genomes, contigs, CDSs, and precomputed RefSeq Nei-Gojobori dN/dS,
 appends EukProt v3 TCS proteins, re-clusters all proteins with MMseqs2 linclust, annotates all
@@ -24,7 +24,7 @@ from typing import List, Tuple
 
 import duckdb
 
-ROOT = Path.home() / "src/open-mgdb"
+ROOT = Path.home() / "src/openmgdb"
 DATA = ROOT / "data"
 DB_DIR = ROOT / "db"
 MMSEQS_DIR = DB_DIR / "mmseqs"
@@ -202,7 +202,7 @@ def main():
                     desc or "EukProt predicted protein", orig_id, aa, False
                 ])
 
-    print(f"[STEP 3] Total proteins in open-mgdb: {mgp_id:,} (RefSeq={len(ref_rows):,} + EukProt={total_ep:,}) in {time.time()-t0:.1f}s", flush=True)
+    print(f"[STEP 3] Total proteins in openmgdb: {mgp_id:,} (RefSeq={len(ref_rows):,} + EukProt={total_ep:,}) in {time.time()-t0:.1f}s", flush=True)
 
     # 4. Rebuild MMseqs2 protein DB + linclust + Pfam-A annotation
     print("[STEP 4] Rebuilding MMseqs2 protein DB & linclust across all proteins...", flush=True)

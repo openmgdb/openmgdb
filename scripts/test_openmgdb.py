@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification of open-mgdb v0.3: 23 tools, EukProt v3, CATH50, MGnify30 HMMER, UniRef100 BLAST, Logan S3 6-frame, Ensembl, Tier-2 zero-cache purity."""
+"""End-to-end verification of openmgdb v0.3: 23 tools, EukProt v3, CATH50, MGnify30 HMMER, UniRef100 BLAST, Logan S3 6-frame, Ensembl, Tier-2 zero-cache purity."""
 from __future__ import annotations
 
 import asyncio
@@ -35,11 +35,11 @@ async def main():
     async with httpx.AsyncClient(timeout=30.0) as c:
         h = (await c.get(f"{BASE}/health")).json()
         print(f"[1] /health OK: {h['name']} {h['version']} | {h['db_version']} | proteins={h['stats']['n_proteins']:,} | clusters={h['stats']['n_clusters']:,} | Euk={h['stats']['by_domain']['Eukaryota']}")
-        assert h["name"] == "open-mgdb"
+        assert h["name"] == "openmgdb"
         assert h["structure_dbs"]["cath50"] is True
         assert h["stats"]["by_domain"]["Eukaryota"]["genomes"] >= 200
 
-    run_id = f"open-mgdb-verify-{uuid.uuid4().hex[:8]}"
+    run_id = f"openmgdb-verify-{uuid.uuid4().hex[:8]}"
 
     async def test_all(s: ClientSession):
         tools = sorted(t.name for t in (await s.list_tools()).tools)
@@ -105,7 +105,7 @@ async def main():
         assert g["returned"] >= 1 and g["_telemetry"]["cache_hit"] is False and g["_provenance"]["cached_locally"] is False
         print(f"[9] Tier-2 GTDB R232 uncached pass-through OK!")
 
-    await run_session({"X-Eval-Run-Id": run_id, "X-Eval-Model": "open-mgdb-test", "X-Eval-Mode": "full-coverage"}, test_all)
+    await run_session({"X-Eval-Run-Id": run_id, "X-Eval-Model": "openmgdb-test", "X-Eval-Mode": "full-coverage"}, test_all)
 
     # Cache purity check: zero Tier-2 proxy_* entries in SQLite!
     async with httpx.AsyncClient(timeout=20.0) as c:

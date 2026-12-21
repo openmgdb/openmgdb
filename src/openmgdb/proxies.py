@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 import httpx
 
+from .config import _default_root, env
 from .backends import sanitize_pdb_text, sanitize_text, validate_aa_sequence, validate_safe_id
 
 # Hardcoded SSRF-safe upstream allowlist + polite rate limits (min seconds between calls per host)
@@ -76,9 +77,9 @@ class LiveProxyClient:
         self._last_ts = {k: 0.0 for k in UPSTREAM_HOSTS}
         self._ncbi_key = os.environ.get("NCBI_API_KEY") or None
         self._jgi_token = os.environ.get("JGI_API_TOKEN") or None
-        self._ebi_email = os.environ.get("OPEN_MGDB_EMAIL", "open-mgdb-eval@example.org")
-        self._ua = "open-mgdb/0.3 (polite open-science/eval client)"
-        self._root = root or (Path.home() / "src/open-mgdb")
+        self._ebi_email = env("EMAIL", "openmgdb-eval@example.org")
+        self._ua = "openmgdb/0.3 (polite open-science/eval client)"
+        self._root = root or _default_root()
         self._tmp_dir = tmp_dir or (self._root / "tmp/runtime")
         self._tmp_dir.mkdir(parents=True, exist_ok=True)
         self._threads = search_threads
@@ -211,7 +212,7 @@ class LiveProxyClient:
                     data={
                         "CMD": "Put", "PROGRAM": "blastp", "DATABASE": database,
                         "QUERY": f">query\n{aa}\n", "EXPECT": str(evalue),
-                        "HITLIST_SIZE": str(max_hits), "TOOL": "open-mgdb", "EMAIL": self._ebi_email,
+                        "HITLIST_SIZE": str(max_hits), "TOOL": "openmgdb", "EMAIL": self._ebi_email,
                     },
                 )
                 r.raise_for_status()

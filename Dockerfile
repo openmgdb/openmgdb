@@ -9,10 +9,10 @@ ARG X86_SIMD=avx2
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    OPEN_MGDB_ROOT=/data \
-    OPEN_MGDB_HOST=0.0.0.0 \
-    OPEN_MGDB_PORT=8765 \
-    OPEN_MGDB_SEARCH_THREADS=8
+    OPENMGDB_ROOT=/data \
+    OPENMGDB_HOST=0.0.0.0 \
+    OPENMGDB_PORT=8765 \
+    OPENMGDB_SEARCH_THREADS=8
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -78,4 +78,4 @@ EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)" || exit 1
 
-CMD ["open-mgdb", "serve", "--host", "0.0.0.0", "--port", "8765"]
+CMD ["openmgdb", "serve", "--host", "0.0.0.0", "--port", "8765"]

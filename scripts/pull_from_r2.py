@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and SHA256-verify an open-mgdb Core permissive snapshot from a public/signed R2 base URL."""
+"""Download and SHA256-verify an openmgdb Core permissive snapshot from a public/signed R2 base URL."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-DEFAULT_BASE_URL = "https://pub-2deaeb11c5a9496cb752ac28e57b2d1b.r2.dev"
+DEFAULT_BASE_URL = "https://data.openmgdb.com"
 
 
 def sha256_file(path: Path) -> str:
@@ -64,13 +64,13 @@ def download_with_retry(url: str, tmp: Path, expected_size: int, max_attempts: i
 
 
 def main():
-    p = argparse.ArgumentParser(description="Pull open-mgdb Core snapshot from Cloudflare R2 HTTPS URL")
+    p = argparse.ArgumentParser(description="Pull openmgdb Core snapshot from Cloudflare R2 HTTPS URL")
     p.add_argument(
         "--base-url",
         default=DEFAULT_BASE_URL,
         help=f"Public R2 base URL (default: {DEFAULT_BASE_URL})",
     )
-    p.add_argument("--dest", default=str(Path.home() / "src/open-mgdb"), help="Destination open-mgdb directory")
+    p.add_argument("--dest", default=str(Path.home() / "src/openmgdb"), help="Destination openmgdb directory")
     p.add_argument("--version", default=None, help="Specific db_version (defaults to LATEST.json)")
     p.add_argument("--workers", type=int, default=4, help="Parallel download workers (default: 4)")
     p.add_argument("--skip-verify", action="store_true", help="Skip SHA256 verification (size check only)")

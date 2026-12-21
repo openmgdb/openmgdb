@@ -10,6 +10,7 @@ db
 dist
 logs
 tmp
+openmgdb-data
 open-mgdb-data
 __pycache__
 *.pyc
