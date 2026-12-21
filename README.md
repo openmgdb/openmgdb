@@ -14,7 +14,7 @@ So we built `open-mgdb`: a local, open-source counterpart you can run on your ow
 
 Rebuilding a useful bioinformatics backend from raw public archives is mostly slow plumbing and licensing cleanup. We packaged that work so you don't have to repeat it.
 
-First, the prebuilt **56.71 GiB Core snapshot** is hosted on a public Cloudflare R2 bucket (`https://pub-2deaeb11c5a9496cb752ac28e57b2d1b.r2.dev`). Curating genomes from RefSeq and EukProt, clustering 7.2M proteins with MMseqs2, annotating Pfam domains, calculating `dN/dS` selection estimates, and indexing four local Foldseek 3D structure databases (plus ProstT5 weights) takes hours of scripting and compute. `scripts/pull_from_r2.py` downloads, resumes, and SHA256-verifies the finished snapshot in one step.
+First, the **56.71 GiB Core snapshot on public Cloudflare R2** (`https://pub-2deaeb11c5a9496cb752ac28e57b2d1b.r2.dev`) ships with all the heavy search and random-access indexes already built. Raw protein sequences are only ~2.5 GiB; almost all the rest is precomputed indexes so queries return in milliseconds to seconds instead of scanning flat files or waiting on public web queues: a prebuilt MMseqs2 k-mer prefilter index for sub-second searches across 7.23M proteins, a DuckDB database indexing genomes, clusters, Pfam annotations, and `dN/dS` scores, BGZF + `.fai`/`.gzi` indexed contigs and CDS for random-access DNA slicing, and four local Foldseek 3D structure databases plus ProstT5 weights. On top of that, a local SQLite cache deduplicates repeated queries across eval runs (~1 ms on cache hits). `scripts/pull_from_r2.py` downloads, resumes, and SHA256-verifies the whole snapshot in one step.
 
 Second, the **license split is enforced in code**. Public biology databases mix Public Domain, CC0, and CC BY 4.0 datasets with ShareAlike (`CC BY-SA 4.0`, like GTDB and ESM Atlas) and custom institutional policies (like DOE JGI). Dropping ShareAlike records into a compiled snapshot creates downstream legal headaches. Instead, `open-mgdb` separates its 23 tools into three tiers: the local Core snapshot (Tier 0) and local SQLite cache for live permissive APIs (Tier 1) only ever hold permissive data, while ShareAlike and custom-terms archives (Tier 2) are wired as live pass-through proxies with caching disabled.
 
@@ -36,8 +36,12 @@ Third, the **binaries and guardrails are packaged**. `Dockerfile` and `flake.nix
   - Archaea: 120 genera (314,693 proteins)
   - Eukaryota: 211 species (4,975,266 proteins: 196 EukProt v3 TCS + 15 RefSeq protists)
 - **5,000,437 clusters** (30% identity, 80% coverage), including 38,922 unannotated clusters with `>=5` members, 28,996 cross-domain clusters, and 263,032 clusters with Nei-Gojobori `dN/dS`.
-- **4 local Foldseek 3D DBs** (`pdb`, `afdb_sp`, `cath50`, `bfvd`) plus `ProstT5` weights, so `search_structure` accepts raw amino-acid sequences as well as PDB coordinates.
-- **Size:** 56.71 GiB across 198 SHA256-verified files and 21 relative symlinks ([`LATEST.json`](https://pub-2deaeb11c5a9496cb752ac28e57b2d1b.r2.dev/LATEST.json)).
+- **Prebuilt indexes on disk (56.71 GiB total**, 198 SHA256-verified files + 21 relative symlinks, [`LATEST.json`](https://pub-2deaeb11c5a9496cb752ac28e57b2d1b.r2.dev/LATEST.json)):
+  - `24.42 GiB`: MMseqs2 protein database + prebuilt k-mer prefilter index (`proteins_db.idx`)
+  - `24.48 GiB`: 4 local Foldseek 3D DBs (`pdb`, `afdb_sp`, `cath50`, `bfvd`, `22.23 GiB`) + `ProstT5` weights (`2.25 GiB`) for sequence-to-structure search
+  - `3.77 GiB`: DuckDB analytical database (`open_mgdb.duckdb`) for fast neighborhood, family, and cluster filtering
+  - `2.70 GiB`: raw protein FASTA (`2.52 GiB`) and Pfam-A profiles (`0.18 GiB`)
+  - `1.33 GiB`: BGZF-compressed + `.fai`/`.gzi`-indexed contigs and CDS for O(1) genomic window slicing
 
 ## Quickstart
 
