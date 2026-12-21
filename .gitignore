@@ -13,3 +13,4 @@ __pycache__/
 *.pyc
 *.egg-info/
 src/*.egg-info/
+open-mgdb-data/

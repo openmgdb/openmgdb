@@ -1,0 +1,23 @@
+services:
+  # One-time setup: pull and SHA256-verify the 56.71 GiB Core snapshot from public R2
+  # Usage: docker compose --profile setup run --rm pull
+  pull:
+    build: .
+    profiles: ["setup"]
+    volumes:
+      - ${OPEN_MGDB_DATA_DIR:-./open-mgdb-data}:/data
+    command: ["python", "/app/scripts/pull_from_r2.py", "--dest", "/data"]
+
+  # MCP (Streamable HTTP) + REST telemetry server on localhost:8765
+  open-mgdb:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${OPEN_MGDB_PORT:-8765}:8765"
+    environment:
+      OPEN_MGDB_ROOT: /data
+      OPEN_MGDB_SEARCH_THREADS: ${OPEN_MGDB_SEARCH_THREADS:-8}
+      OPEN_MGDB_API_KEY: ${OPEN_MGDB_API_KEY:-}
+      OPEN_MGDB_BLIND_SALT: ${OPEN_MGDB_BLIND_SALT:-open-mgdb-blind-v1}
+    volumes:
+      - ${OPEN_MGDB_DATA_DIR:-./open-mgdb-data}:/data

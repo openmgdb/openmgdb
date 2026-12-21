@@ -1,0 +1,16 @@
+.git
+.env
+.env.*
+.venv
+.nix-tools
+bin
+cache
+data
+db
+dist
+logs
+tmp
+open-mgdb-data
+__pycache__
+*.pyc
+*.egg-info
