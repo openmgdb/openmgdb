@@ -1,5 +1,5 @@
 {
-  description = "open-mgdb: self-hostable, license-tiered bioinformatics database and MCP server";
+  description = "openmgdb: self-hostable, license-tiered bioinformatics database and MCP server";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -92,13 +92,13 @@
         {
           # Lean shell for pulling the R2 Core snapshot and running the MCP server
           default = pkgs.mkShell {
-            name = "open-mgdb";
+            name = "openmgdb";
             packages = runtimeTools;
           };
 
           # Full toolchain for rebuilding Core snapshots from upstream archives
           build = pkgs.mkShell {
-            name = "open-mgdb-build";
+            name = "openmgdb-build";
             packages = runtimeTools ++ buildTools;
           };
         }

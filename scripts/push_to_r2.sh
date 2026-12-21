@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$ROOT/bin:$ROOT/.nix-tools/bin:$PATH"
-BUCKET="${1:-open-mgdb}"
+BUCKET="${1:-openmgdb}"
 
 set -a
 source "$ROOT/.env"
@@ -21,7 +21,7 @@ DB_VERSION="$(jq -r .latest_version "$LATEST_JSON")"
 MANIFEST="$ROOT/dist/r2_core/r2-core-manifest-${DB_VERSION}.json"
 FILES_TXT="$ROOT/dist/r2_core/files-${DB_VERSION}.txt"
 
-echo "=== Syncing open-mgdb Core (${DB_VERSION}) -> r2:${BUCKET}/core/${DB_VERSION}/ ==="
+echo "=== Syncing openmgdb Core (${DB_VERSION}) -> r2:${BUCKET}/core/${DB_VERSION}/ ==="
 rclone copy \
   --files-from "$FILES_TXT" \
   "$ROOT" "r2:${BUCKET}/core/${DB_VERSION}/" \

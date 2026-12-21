@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Verify license purity, compute parallel SHA256 checksums, capture relative symlinks,
-and generate CF R2 Core manifests for open-mgdb (permissive-only)."""
+and generate CF R2 Core manifests for openmgdb (permissive-only)."""
 from __future__ import annotations
 
 import concurrent.futures as cf
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import duckdb
 
-ROOT = Path.home() / "src/open-mgdb"
+ROOT = Path.home() / "src/openmgdb"
 OUT_DIR = ROOT / "dist/r2_core"
 
 ALLOWLIST = [
@@ -119,14 +119,14 @@ def main():
     total_bytes = sum(e["size_bytes"] for e in entries)
 
     manifest = {
-        "name": "open-mgdb",
+        "name": "openmgdb",
         "db_version": db_version,
         "tier": "tier0_local_permissive_core",
         "licenses_summary": [
             "U.S. Gov Public Domain (NCBI RefSeq)",
             "CC0 1.0 (Pfam, PDB)",
             "CC BY 4.0 (EukProt v3 TCS, AFDB/Swiss-Prot, CATH50, BFVD, derived indexes)",
-            "MIT (ProstT5, open-mgdb software)",
+            "MIT (ProstT5, openmgdb software)",
         ],
         "contains_by_sa": False,
         "contains_non_commercial": False,
@@ -149,7 +149,7 @@ def main():
     files_list.write_text("\n".join(e["path"] for e in entries) + "\n")
 
     latest = {
-        "name": "open-mgdb",
+        "name": "openmgdb",
         "latest_version": db_version,
         "manifest_path": f"core/{db_version}/manifest.json",
         "prefix": f"core/{db_version}/",

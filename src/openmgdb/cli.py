@@ -101,7 +101,7 @@ def cmd_smoke_test(args):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="open-mgdb")
+    p = argparse.ArgumentParser(prog="openmgdb")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     ps = sub.add_parser("serve", help="Run Streamable HTTP MCP + REST telemetry server")

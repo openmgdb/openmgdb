@@ -1,11 +1,11 @@
-# Data & Model Attribution (`open-mgdb`)
+# Data & Model Attribution (`openmgdb`)
 
-The `open-mgdb` **software** is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+The `openmgdb` **software** is licensed under the **MIT License** ([`LICENSE`](LICENSE)).
 Full verbatim third-party license texts (MIT, AFL-3.0, CC BY 4.0, CC0 1.0) are included in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 
 The **Core R2 data snapshot** (`core/`) strictly contains **permissively licensed** datasets (**U.S. Gov Public Domain / CC0 1.0 / CC BY 4.0 / MIT / AFL-3.0**) — **zero ShareAlike (`CC BY-SA`) and zero Non-Commercial (`CC BY-NC`) data** are included in the Core snapshot or SQLite cache.
 
-All derived cluster tables, Pfam annotations, and Nei-Gojobori `dN/dS` metrics computed by `open-mgdb` over the Core snapshot are released under **CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/), subject to the underlying source credits below.
+All derived cluster tables, Pfam annotations, and Nei-Gojobori `dN/dS` metrics computed by `openmgdb` over the Core snapshot are released under **CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/), subject to the underlying source credits below.
 
 ---
 
@@ -48,8 +48,8 @@ These tools forward queries directly with `cacheable=False` hard-enforced. Zero 
 ## Disclaimers, Upstream Terms & Removal Requests
 
 - **No endorsement & no warranty:** Inclusion of third-party datasets or model weights does not imply endorsement by any upstream author or institution. All data, indexes, and outputs are provided **"as is"** without warranty of any kind and are not intended for clinical or diagnostic use.
-- **Upstream source rights:** Source data retains its original source's license and terms (including individual proteomes aggregated by EukProt v3 or records deposited to NCBI/INSDC). `open-mgdb` grants no independent rights in third-party source data, and original depositors or countries of origin may hold claims (e.g., under Nagoya Protocol / DSI frameworks).
-- **Removal / takedown requests:** If you are a rights holder or depositor and want a specific record removed from the `open-mgdb` Core snapshot, please open an issue at https://github.com/loglogai/open-mgdb/issues with the accession/record ID and reason.
+- **Upstream source rights:** Source data retains its original source's license and terms (including individual proteomes aggregated by EukProt v3 or records deposited to NCBI/INSDC). `openmgdb` grants no independent rights in third-party source data, and original depositors or countries of origin may hold claims (e.g., under Nagoya Protocol / DSI frameworks).
+- **Removal / takedown requests:** If you are a rights holder or depositor and want a specific record removed from the `openmgdb` Core snapshot, please open an issue at https://github.com/openmgdb/openmgdb/issues with the accession/record ID and reason.
 
 ---
 

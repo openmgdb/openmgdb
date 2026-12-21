@@ -1,6 +1,6 @@
-# Third-Party Licenses & Notices (`open-mgdb`)
+# Third-Party Licenses & Notices (`openmgdb`)
 
-This file accompanies `open-mgdb` and its Core data snapshot (`r2:open-mgdb/core/`).
+This file accompanies `openmgdb` and its Core data snapshot (`r2:openmgdb/core/`).
 See [`ATTRIBUTION.md`](ATTRIBUTION.md) for per-dataset citations, source URLs, and descriptions of modifications.
 
 ---
@@ -97,7 +97,7 @@ The following Core snapshot components are licensed under the **Creative Commons
 - **CATH50 Structural Domains (`data/structures/cath50*`)** — I. Sillitoe, N. Dawson, C. Orengo, et al., University College London (https://www.cathdb.info/). Provided in Foldseek indexed format; no endorsement is implied.
 - **BFVD (Big Fantastic Virus Database, `data/structures/bfvd*`)** — Rachel Seongeun Kim, Milot Mirdita, Martin Steinegger, et al., Steinegger Lab (https://bfvd.foldseek.com/, https://doi.org/10.5281/zenodo.13992244). Provided in Foldseek indexed format; no endorsement is implied.
 - **EukProt v3 TCS (The Comparative Set, 196 species; `data/eukprot/TCS.txt` and proteins merged into `db/proteins.faa`, `db/open_mgdb.duckdb`, `db/mmseqs/`)** — Daniel J. Richter, Cédric Berney, et al. (https://doi.org/10.24072/pcjournal.173, https://doi.org/10.6084/m9.figshare.21586065). Modifications: per-species exact sequence deduplication, length filtering (`25-25,000 AA`), clustering with MMseqs2, and Pfam-A annotation. Underlying proteomes aggregated by EukProt retain their respective original source credits and terms.
-- **Derived `open-mgdb` cluster tables, Pfam-A annotations, and Nei-Gojobori `dN/dS` metrics (`db/open_mgdb.duckdb`)** — Released under **CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/).
+- **Derived `openmgdb` cluster tables, Pfam-A annotations, and Nei-Gojobori `dN/dS` metrics (`db/open_mgdb.duckdb`)** — Released under **CC BY 4.0** (https://creativecommons.org/licenses/by/4.0/).
 
 All CC BY 4.0 materials are provided **as is**, without warranty of any kind, express or implied (see CC BY 4.0 Section 5).
 

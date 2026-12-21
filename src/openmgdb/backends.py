@@ -730,7 +730,7 @@ class OpenMGDBBackend:
         if len(q_clean) <= 80 and RE_SAFE_ID.match(q_clean) and not (len(q_clean) >= 30 and RE_AA_CLEAN.match(q_clean.upper())):
             rec = self._resolve_protein_row(q_clean)
             if rec is None:
-                raise ValueError(f"Query '{q_clean}' looks like an ID but was not found in open-mgdb.")
+                raise ValueError(f"Query '{q_clean}' looks like an ID but was not found in openmgdb.")
             aa = rec["aa_seq"]
             resolved_from = rec["protein_id"]
         else:
@@ -905,7 +905,7 @@ class OpenMGDBBackend:
                 if mode == "protein_id":
                     rec = self._resolve_protein_row(q_raw)
                     if rec is None:
-                        raise ValueError(f"Protein '{q_raw}' not found in open-mgdb.")
+                        raise ValueError(f"Protein '{q_raw}' not found in openmgdb.")
                     aa = rec["aa_seq"]
                     resolved_from = rec["protein_id"]
                 else:
