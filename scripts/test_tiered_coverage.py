@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Verify 3-tier coverage: Tier 0 local cached, Tier 1 permissive live cached, Tier 2 BY-SA/JGI strictly UNCACHED."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import uuid
+
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
+
+
+async def run_session(headers: dict[str, str], coro):
+    async with httpx.AsyncClient(headers=headers, timeout=120.0) as http_client:
+        async with streamable_http_client(f"{BASE}/mcp", http_client=http_client) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                return await coro(session)
+
+
+def parse_res(res) -> dict:
+    if getattr(res, "structuredContent", None):
+        return res.structuredContent
+    for c in res.content:
+        if getattr(c, "text", None):
+            return json.loads(c.text)
+    raise RuntimeError(f"Bad result: {res}")
+
+
+async def main():
+    run_full = f"tier-full-{uuid.uuid4().hex[:8]}"
+
+    async def test_full(s: ClientSession):
+        tools = sorted(t.name for t in (await s.list_tools()).tools)
+        print(f"[1] Registered {len(tools)} MCP tools: {tools}")
+        assert len(tools) == 19, f"Expected 19 tools, got {len(tools)}"
+
+        # --- Tier 1 Permissive Live (MUST cache!) ---
+        u1 = parse_res(await s.call_tool("lookup_uniprot", {"query": "P0A799"}))
+        assert u1["accession"] == "P0A799" and u1["_provenance"]["cached_locally"] is True
+        u2 = parse_res(await s.call_tool("lookup_uniprot", {"query": "P0A799"}))
+        assert u2["_telemetry"]["cache_hit"] is True
+        print(f"[2] Tier-1 UniProt OK + CACHED: {u1['uniprot_id']} (miss={u1['_telemetry']['served_ms']}ms -> hit={u2['_telemetry']['served_ms']}ms)")
+
+        ip = parse_res(await s.call_tool("lookup_interpro", {"accession": "PF00078"}))
+        assert ip["accession"] == "PF00078"
+        print(f"[3] Tier-1 InterPro OK: {ip['accession']} ({ip.get('name')})")
+
+        ena = parse_res(await s.call_tool("search_ena_sra", {"query": "ERR6338398", "result_type": "read_run", "limit": 2}))
+        assert ena["returned"] >= 1
+        print(f"[4] Tier-1 ENA/SRA OK: {ena['records'][0].get('run_accession')} ({ena['records'][0].get('scientific_name')})")
+
+        ncbi = parse_res(await s.call_tool("lookup_ncbi", {"db": "bioproject", "query": "PRJNA13", "limit": 2}))
+        assert ncbi["returned"] >= 1
+        print(f"[5] Tier-1 NCBI Entrez OK: returned={ncbi['returned']}")
+
+        mgn = parse_res(await s.call_tool("search_mgnify", {"endpoint": "studies", "search": "marine", "limit": 2}))
+        assert mgn["returned"] >= 1
+        print(f"[6] Tier-1 MGnify OK: returned={mgn['returned']} (total={mgn['total_count']})")
+
+        pr = parse_res(await s.call_tool("search_pride", {"keyword": "soil", "limit": 2}))
+        assert pr["returned"] >= 1
+        print(f"[7] Tier-1 PRIDE OK: {pr['projects'][0]['accession']}")
+
+        lit = parse_res(await s.call_tool("search_literature", {"query": "TITLE:CRISPR", "limit": 2}))
+        assert lit["returned"] >= 1
+        print(f"[8] Tier-1 EuropePMC OK: hit_count={lit['hit_count']}, top='{lit['papers'][0]['title'][:60]}'")
+
+        # --- Tier 2 ShareAlike / JGI (MUST NEVER CACHE!) ---
+        g1 = parse_res(await s.call_tool("proxy_gtdb", {"query": "Solirubrobacter", "limit": 2}))
+        g2 = parse_res(await s.call_tool("proxy_gtdb", {"query": "Solirubrobacter", "limit": 2}))
+        assert g1["returned"] >= 1 and g1["_provenance"]["cached_locally"] is False
+        assert g1["_telemetry"]["cache_hit"] is False and g2["_telemetry"]["cache_hit"] is False
+        print(f"[9] Tier-2 GTDB R232 pass-through OK + VERIFIED UNCACHED (call1_hit={g1['_telemetry']['cache_hit']}, call2_hit={g2['_telemetry']['cache_hit']})")
+
+        sp = parse_res(await s.call_tool("proxy_spire", {"limit": 2}))
+        assert sp["returned"] >= 1 and sp["_provenance"]["cached_locally"] is False and sp["_telemetry"]["cache_hit"] is False
+        print(f"[10] Tier-2 SPIRE pass-through OK + UNCACHED: returned={sp['returned']}")
+
+        jgi = parse_res(await s.call_tool("proxy_jgi_portal", {"query": "Solirubrobacter", "limit": 2}))
+        assert jgi["returned"] >= 1 and jgi["_provenance"]["cached_locally"] is False and jgi["_telemetry"]["cache_hit"] is False
+        print(f"[11] Tier-2 JGI Portal pass-through OK + UNCACHED: total_hits={jgi['total_hits']}, top='{jgi['organisms'][0]['name'][:50]}'")
+
+        # Remote Foldseek (ESM Atlas mgnify_esm30) with short conserved domain
+        fs = parse_res(await s.call_tool("proxy_foldseek_remote", {
+            "query": "1CRN",
+            "databases": ["mgnify_esm30"],
+            "max_hits": 5,
+        }))
+        assert fs["hit_count"] >= 1 and fs["_provenance"]["cached_locally"] is False and fs["_telemetry"]["cache_hit"] is False
+        print(f"[12] Tier-2 Remote Foldseek (ESM Atlas) pass-through OK + UNCACHED: hits={fs['hit_count']}, top={fs['hits'][0]['target']}")
+
+    await run_session({"X-Eval-Run-Id": run_full, "X-Eval-Model": "tier-test", "X-Eval-Mode": "full-coverage"}, test_full)
+
+    # Verify SQLite cache has ZERO proxy_* entries!
+    async with httpx.AsyncClient(timeout=20.0) as c:
+        cs = (await c.get(f"{BASE}/cache/stats")).json()
+        cached_tools = {x["tool_name"] for x in cs["cache_by_tool"]}
+        leaked = [t for t in cached_tools if t.startswith("proxy_")]
+        assert not leaked, f"CRITICAL: Tier-2 tools leaked into SQLite cache: {leaked}"
+        print(f"[13] SQLite cache purity audit PASSED: zero Tier-2 entries in cache! Cached tools={sorted(cached_tools)}")
+
+    # Verify X-Eval-Mode: local-only blocks Tier 1 & Tier 2
+    async def test_local_only(s: ClientSession):
+        r0 = parse_res(await s.call_tool("explore_clusters", {"limit": 1}))
+        assert r0["returned"] == 1
+        r1 = parse_res(await s.call_tool("lookup_uniprot", {"query": "P0A799"}))
+        r2 = parse_res(await s.call_tool("proxy_gtdb", {"query": "Solirubrobacter"}))
+        assert r1["error_code"] == "MODE_RESTRICTED" and r2["error_code"] == "MODE_RESTRICTED"
+        print("[14] X-Eval-Mode: local-only enforcement PASSED!")
+
+    await run_session({"X-Eval-Run-Id": f"local-{uuid.uuid4().hex[:6]}", "X-Eval-Mode": "local-only"}, test_local_only)
+
+    # Verify X-Eval-Mode: permissive-only allows Tier 1, blocks Tier 2
+    async def test_permissive_only(s: ClientSession):
+        r1 = parse_res(await s.call_tool("lookup_uniprot", {"query": "P0A799"}))
+        r2 = parse_res(await s.call_tool("proxy_gtdb", {"query": "Solirubrobacter"}))
+        assert r1["accession"] == "P0A799" and r2["error_code"] == "LICENSE_TIER_RESTRICTED"
+        print("[15] X-Eval-Mode: permissive-only enforcement PASSED!")
+
+    await run_session({"X-Eval-Run-Id": f"perm-{uuid.uuid4().hex[:6]}", "X-Eval-Mode": "permissive-only"}, test_permissive_only)
+
+    # Verify X-Eval-Blind: 1 blocks literature & organism-leaking APIs
+    async def test_blind(s: ClientSession):
+        r_lit = parse_res(await s.call_tool("search_literature", {"query": "CRISPR"}))
+        r_uni = parse_res(await s.call_tool("lookup_uniprot", {"query": "P0A799"}))
+        r_ipr = parse_res(await s.call_tool("lookup_interpro", {"accession": "PF00078"}))
+        assert r_lit["error_code"] == "BLIND_MODE_RESTRICTED"
+        assert r_uni["error_code"] == "BLIND_MODE_RESTRICTED"
+        assert r_ipr["accession"] == "PF00078"
+        print("[16] X-Eval-Blind: 1 leakage-guard enforcement PASSED!")
+
+    await run_session({"X-Eval-Run-Id": f"blind-{uuid.uuid4().hex[:6]}", "X-Eval-Blind": "1"}, test_blind)
+
+    print("\nALL 16 LICENSE-TIERED COVERAGE TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
