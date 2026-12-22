@@ -8,7 +8,7 @@ When Anthropic released [Claude Conjectures](https://conjectures.claude.com/), t
 
 Anthropic's hosted `mgdb` doesn't let you do that. Its OAuth Dynamic Client Registration at `mgdb.mcp.claude.com/mcp` rejects `localhost` and third-party redirect URIs, restricting access to first-party `claude.ai` connectors. Even if you could connect external models, a black-box hosted API gives you no frozen snapshot for reproducibility, no per-call trace exports, no compute budget enforcement, and no blind mode to stop models from pattern-matching famous species names or papers.
 
-So we built `openmgdb`: a local, open-source counterpart you can run on your own box and connect to any MCP client.
+So we built `openmgdb`: a local, source-available counterpart you can run on your own box and connect to any MCP client.
 
 ## What work is already done for you
 
@@ -253,7 +253,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 ## License and attribution
 
-- Code: MIT ([`LICENSE`](LICENSE)).
+- Code: MIT + NO CLAUDE (MITNC-1.0) ([`LICENSE`](LICENSE)) — MIT-style permissive terms for everyone except Anthropic, PBC. Source-available; not an OSI-approved open-source license.
 - Core snapshot provenance and dataset citations: [`ATTRIBUTION.md`](ATTRIBUTION.md).
 - Bundled third-party model licenses (ProstT5 MIT, ProtT5 AFL-3.0): [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 - Default R2 mirror: `https://data.openmgdb.com` (override with `--base-url`).

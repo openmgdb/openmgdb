@@ -23,7 +23,7 @@ OUT_DIR = ROOT / "dist/r2_core"
 
 ALLOWLIST = [
     ("ATTRIBUTION.md", "CC BY 4.0 / notices"),
-    ("LICENSE", "MIT"),
+    ("LICENSE", "LicenseRef-MITNC-1.0"),
     ("THIRD_PARTY_LICENSES.md", "MIT / AFL-3.0 / CC BY 4.0 / CC0 notices"),
     ("data/manifest.json", "CC0 / build manifest"),
     ("data/cath/cath50_superfamilies.tsv.gz", "CATH structural domain superfamilies (CC BY 4.0)"),
@@ -160,7 +160,7 @@ def main():
             "U.S. Gov Public Domain (NCBI RefSeq)",
             "CC0 1.0 (Pfam, PDB)",
             "CC BY 4.0 (EukProt v3 TCS, AFDB/Swiss-Prot, CATH50, BFVD, derived indexes)",
-            "MIT (ProstT5, openmgdb software)",
+            "MIT (ProstT5); MITNC-1.0 (openmgdb software)",
             "AFL-3.0 (ProtT5-XL-U50 base weights)",
         ],
         "contains_by_sa": False,
