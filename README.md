@@ -253,7 +253,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 
 ## License and attribution
 
-- Code: MIT + NO CLAUDE (MITNC-1.0) ([`LICENSE`](LICENSE)) — MIT-style permissive terms for everyone except Anthropic, PBC. Source-available; not an OSI-approved open-source license.
+- Code: MIT + NO CLAUDE (MITNC-1.0) ([`LICENSE`](LICENSE)) — MIT-style permissive terms for everyone except Anthropic, PBC.
 - Core snapshot provenance and dataset citations: [`ATTRIBUTION.md`](ATTRIBUTION.md).
 - Bundled third-party model licenses (ProstT5 MIT, ProtT5 AFL-3.0): [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 - Default R2 mirror: `https://data.openmgdb.com` (override with `--base-url`).
