@@ -8,7 +8,7 @@ When Anthropic released [Claude Conjectures](https://conjectures.claude.com/), t
 
 Anthropic's hosted `mgdb` doesn't let you do that. Its OAuth Dynamic Client Registration at `mgdb.mcp.claude.com/mcp` rejects `localhost` and third-party redirect URIs, restricting access to first-party `claude.ai` connectors. Even if you could connect external models, a black-box hosted API gives you no frozen snapshot for reproducibility, no per-call trace exports, no compute budget enforcement, and no blind mode to stop models from pattern-matching famous species names or papers.
 
-So we built `openmgdb`: a local, source-available counterpart you can run on your own box and connect to any MCP client.
+So we built `openmgdb`: a local, open-source counterpart you can run on your own box and connect to any MCP client.
 
 ## What work is already done for you
 
