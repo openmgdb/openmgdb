@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 
-CACHE_SCHEMA_VERSION = 5
+CACHE_SCHEMA_VERSION = 6
 
 
 @dataclass
@@ -28,6 +28,9 @@ class RunSpec:
     db_version: str = ""
     strict_eval_only: bool = False
     custom_blind_salt: bool = False
+    admin_token_configured: bool = False
+    blind_salt_fp: str = ""
+    expires_at: str = ""
 
 
 class BudgetExceededError(Exception):
@@ -39,6 +42,10 @@ class BudgetExceededError(Exception):
 
 class RunClosedError(RuntimeError):
     """Raised when attempting to call a tool on a closed run."""
+
+
+class RunExpiredError(RuntimeError):
+    """Raised when attempting to call a tool on an expired run."""
 
 
 class RunAlreadyLockedError(Exception):
@@ -61,13 +68,20 @@ def verify_token(raw_token: str, stored_hash: str) -> bool:
     return hmac.compare_digest(hash_token(raw_token), stored_hash)
 
 
-def make_cache_key(db_version: str, tool_name: str, args: dict[str, Any], blind_mode: bool) -> str:
+def make_cache_key(
+    db_version: str,
+    tool_name: str,
+    args: dict[str, Any],
+    blind_mode: bool,
+    blind_salt_fp: str = "",
+) -> str:
     payload = canonical_json({
         "s": CACHE_SCHEMA_VERSION,
         "v": db_version,
         "t": tool_name,
         "a": args,
         "b": bool(blind_mode),
+        "sf": blind_salt_fp if blind_mode else "",
     })
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -162,6 +176,9 @@ class TelemetryCacheStore:
                 self._ensure_column(con, "eval_runs", "closed_at", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "eval_runs", "strict_eval_only", "INTEGER NOT NULL DEFAULT 0")
                 self._ensure_column(con, "eval_runs", "custom_blind_salt", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(con, "eval_runs", "admin_token_configured", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(con, "eval_runs", "blind_salt_fp", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(con, "eval_runs", "expires_at", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "cache_key", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "db_version", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "eval_mode", "TEXT NOT NULL DEFAULT ''")
@@ -228,8 +245,9 @@ class TelemetryCacheStore:
                     INSERT INTO eval_runs
                     (run_id, model, eval_name, eval_mode, budget_max_calls, budget_max_compute_ms,
                      blind_mode, locked, run_token_hash, db_version, closed_at,
-                     strict_eval_only, custom_blind_salt, created_at_utc, metadata_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+                     strict_eval_only, custom_blind_salt, admin_token_configured,
+                     blind_salt_fp, expires_at, created_at_utc, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         spec.run_id,
@@ -244,6 +262,9 @@ class TelemetryCacheStore:
                         spec.db_version,
                         1 if spec.strict_eval_only else 0,
                         1 if spec.custom_blind_salt else 0,
+                        1 if spec.admin_token_configured else 0,
+                        spec.blind_salt_fp,
+                        spec.expires_at,
                         now,
                         json.dumps(metadata or {}, sort_keys=True),
                     ),
@@ -346,16 +367,19 @@ class TelemetryCacheStore:
             con = self._connect()
             try:
                 con.execute("BEGIN IMMEDIATE")
-                rchk = con.execute("SELECT closed_at FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
+                rchk = con.execute("SELECT closed_at, expires_at FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
                 if rchk is not None and (rchk["closed_at"] or "").strip():
                     con.execute("ROLLBACK")
                     raise RunClosedError(f"Run '{run_id}' is closed and no longer accepts tool calls.")
+                if rchk is not None and (rchk["expires_at"] or "").strip() and now > rchk["expires_at"]:
+                    con.execute("ROLLBACK")
+                    raise RunExpiredError(f"Run '{run_id}' has expired.")
                 row = con.execute(
                     """
                     SELECT
                         SUM(CASE WHEN status IN ('ok', 'pending') AND tool_name != 'get_run_budget' THEN 1 ELSE 0 END) AS calls_used,
                         COALESCE(SUM(CASE WHEN status IN ('ok', 'pending') AND tool_name != 'get_run_budget' THEN billed_compute_ms ELSE 0.0 END), 0.0) AS compute_used,
-                        SUM(CASE WHEN status IN ('error', 'blocked') AND COALESCE(error_code, '') NOT IN ('RUN_TOKEN_INVALID', 'RUN_NOT_REGISTERED', 'RUN_CLOSED') THEN 1 ELSE 0 END) AS err_count
+                        SUM(CASE WHEN status IN ('error', 'blocked') AND COALESCE(error_code, '') NOT IN ('RUN_TOKEN_INVALID', 'RUN_NOT_REGISTERED', 'RUN_CLOSED', 'RUN_EXPIRED') THEN 1 ELSE 0 END) AS err_count
                     FROM tool_calls
                     WHERE run_id = ?
                     """,

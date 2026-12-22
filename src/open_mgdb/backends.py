@@ -510,12 +510,20 @@ class OpenMGDBBackend:
 
         cid = ident
         if not ident.startswith("MGC"):
-            row = con.execute(
-                "SELECT cluster_id FROM proteins WHERE protein_id = ? OR refseq_acc = ? LIMIT 1",
-                [ident, ident],
-            ).fetchone()
+            if blind_mode:
+                if not ident.startswith("MGP"):
+                    return {"found": False, "error": "Cluster or protein not found."}
+                row = con.execute(
+                    "SELECT cluster_id FROM proteins WHERE protein_id = ? LIMIT 1",
+                    [ident],
+                ).fetchone()
+            else:
+                row = con.execute(
+                    "SELECT cluster_id FROM proteins WHERE protein_id = ? OR refseq_acc = ? LIMIT 1",
+                    [ident, ident],
+                ).fetchone()
             if row is None:
-                return {"found": False, "error": f"No protein or cluster found for '{ident}'."}
+                return {"found": False, "error": "Cluster or protein not found."}
             cid = row[0]
 
         crow = con.execute("SELECT * FROM clusters WHERE cluster_id = ?", [cid]).fetchone()

@@ -964,7 +964,12 @@ def main():
         print("[STEP 8] Building MMseqs2 prefilter index (fast searches)...", flush=True)
         idx_tmp = TMP_DIR / "mm_idx"
         idx_tmp.mkdir(exist_ok=True)
-        run_cmd(["mmseqs", "createindex", str(pdb), str(idx_tmp), "--threads", str(THREADS), "-v", "2"], "mmseqs createindex")
+        run_cmd(["mmseqs", "createindex", str(pdb), str(idx_tmp), "--threads", str(THREADS), "-v", "2"], "mmseqs createindex proteins_db")
+        if (MMSEQS_DIR / "reps_db").exists():
+            reps_tmp = TMP_DIR / "mm_reps_idx"
+            reps_tmp.mkdir(exist_ok=True)
+            run_cmd(["mmseqs", "createindex", str(MMSEQS_DIR / "reps_db"), str(reps_tmp), "--threads", str(THREADS), "-s", "5.7", "-v", "2"], "mmseqs createindex reps_db")
+            shutil.rmtree(reps_tmp, ignore_errors=True)
         shutil.rmtree(idx_tmp, ignore_errors=True)
     else:
         print("[STEP 8] Skipping full MMseqs2 k-mer index to preserve disk headroom.", flush=True)
