@@ -983,9 +983,32 @@ class OpenMGDBBackend:
                                 "alntmscore": round(float(parts[12]), 4) if has_ca else None,
                             })
 
-            # Sort merged hits across DBs by bitscore descending, evalue ascending
-            all_hits.sort(key=lambda h: (-h["bits"], h["evalue"]))
-            top_hits = all_hits[:max_hits]
+            # Sort each DB internally by (-bits, evalue), then interleave across DBs when multiple DBs
+            # are queried so domain-level DBs (e.g. cath50) are never starved by full-length DBs (e.g. afdb_sp).
+            if len(targets) == 1:
+                all_hits.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
+                top_hits = all_hits[:max_hits]
+            else:
+                by_db: dict[str, list[dict[str, Any]]] = {t[0]: [] for t in targets}
+                for h in all_hits:
+                    by_db[h["target_db"]].append(h)
+                for hs in by_db.values():
+                    hs.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
+                top_hits = []
+                idx = 0
+                while len(top_hits) < max_hits:
+                    added = False
+                    for tname, _ in targets:
+                        hs = by_db[tname]
+                        if idx < len(hs):
+                            top_hits.append(hs[idx])
+                            added = True
+                            if len(top_hits) >= max_hits:
+                                break
+                    if not added:
+                        break
+                    idx += 1
+                top_hits.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
             return {
                 "query_mode": mode,
                 "resolved_from": resolved_from,

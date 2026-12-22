@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 
 @dataclass
