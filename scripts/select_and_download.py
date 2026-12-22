@@ -6,13 +6,26 @@ import os
 import random
 import subprocess
 import sys
+import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
-ROOT = Path.home() / "src/openmgdb"
+ROOT = Path(
+    os.environ.get("OPENMGDB_ROOT")
+    or os.environ.get("OPEN_MGDB_ROOT")
+    or Path(__file__).resolve().parent.parent
+).resolve()
 RAW = ROOT / "data/raw"
 GENOMES_DIR = ROOT / "data/genomes"
+RAW.mkdir(parents=True, exist_ok=True)
 GENOMES_DIR.mkdir(parents=True, exist_ok=True)
+(ROOT / "tmp").mkdir(parents=True, exist_ok=True)
+
+SUMMARY_URLS = {
+    "archaea": "https://ftp.ncbi.nlm.nih.gov/genomes/refseq/archaea/assembly_summary.txt",
+    "bacteria": "https://ftp.ncbi.nlm.nih.gov/genomes/refseq/bacteria/assembly_summary.txt",
+    "protozoa": "https://ftp.ncbi.nlm.nih.gov/genomes/refseq/protozoa/assembly_summary.txt",
+}
 
 SEED = 20261221
 rng = random.Random(SEED)
@@ -43,6 +56,12 @@ PRIORITY_ARCH_GENERA = [
 
 def load_summary(name: str):
     path = RAW / f"{name}_summary.txt"
+    if not path.exists():
+        url = SUMMARY_URLS[name]
+        print(f"Downloading {url} -> {path} ...", flush=True)
+        tmp = path.with_suffix(".txt.part")
+        urllib.request.urlretrieve(url, tmp)
+        tmp.replace(path)
     header = None
     rows = []
     with path.open() as f:

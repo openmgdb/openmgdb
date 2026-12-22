@@ -601,18 +601,40 @@ class TelemetryCacheStore:
             finally:
                 con.close()
 
-    def cache_get(self, cache_key: str) -> Optional[tuple[dict[str, Any], float]]:
+    def cache_get(self, cache_key: str, max_age_s: int = 0) -> Optional[tuple[dict[str, Any], float]]:
         with self._lock:
             con = self._connect()
             try:
                 row = con.execute(
-                    "SELECT response_json, original_backend_ms FROM cache WHERE cache_key = ?",
+                    "SELECT response_json, original_backend_ms, created_at_utc FROM cache WHERE cache_key = ?",
                     (cache_key,),
                 ).fetchone()
                 if row is None:
                     return None
+                if max_age_s > 0:
+                    try:
+                        created = datetime.datetime.fromisoformat(row["created_at_utc"])
+                        if created.tzinfo is None:
+                            created = created.replace(tzinfo=datetime.timezone.utc)
+                        age_s = (datetime.datetime.now(datetime.timezone.utc) - created).total_seconds()
+                        if age_s > max_age_s:
+                            return None
+                    except ValueError:
+                        return None
                 con.execute("UPDATE cache SET hit_count = hit_count + 1 WHERE cache_key = ?", (cache_key,))
                 return json.loads(row["response_json"]), float(row["original_backend_ms"])
+            finally:
+                con.close()
+
+    def clear_cache(self, tool_name: Optional[str] = None) -> int:
+        with self._lock:
+            con = self._connect()
+            try:
+                if tool_name:
+                    cur = con.execute("DELETE FROM cache WHERE tool_name = ?", (tool_name,))
+                else:
+                    cur = con.execute("DELETE FROM cache")
+                return int(cur.rowcount or 0)
             finally:
                 con.close()
 

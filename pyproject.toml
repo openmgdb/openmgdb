@@ -4,11 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openmgdb"
-version = "0.1.0"
-description = "Local openmgdb bioinformatics store and caching/telemetry MCP server"
+version = "0.5.0"
+description = "Self-hostable, license-tiered bioinformatics database and MCP server"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
-    "mcp>=2.0.0",
+    "mcp>=2.0.0,<3",
     "duckdb>=1.2.0",
     "uvicorn>=0.34.0",
     "starlette>=0.46.0",
@@ -16,6 +18,16 @@ dependencies = [
     "pydantic>=2.10.0",
     "pyfaidx>=0.8.1",
 ]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/openmgdb/openmgdb"
+Repository = "https://github.com/openmgdb/openmgdb"
+Issues = "https://github.com/openmgdb/openmgdb/issues"
 
 [project.scripts]
 openmgdb = "openmgdb.cli:main"

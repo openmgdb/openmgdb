@@ -14,7 +14,11 @@ from pathlib import Path
 
 import duckdb
 
-ROOT = Path.home() / "src/openmgdb"
+ROOT = Path(
+    os.environ.get("OPENMGDB_ROOT")
+    or os.environ.get("OPEN_MGDB_ROOT")
+    or Path(__file__).resolve().parent.parent
+).resolve()
 OUT_DIR = ROOT / "dist/r2_core"
 
 ALLOWLIST = [
@@ -22,6 +26,7 @@ ALLOWLIST = [
     ("LICENSE", "MIT"),
     ("THIRD_PARTY_LICENSES.md", "MIT / AFL-3.0 / CC BY 4.0 / CC0 notices"),
     ("data/manifest.json", "CC0 / build manifest"),
+    ("data/cath/cath50_superfamilies.tsv.gz", "CATH structural domain superfamilies (CC BY 4.0)"),
     ("data/eukprot/TCS.txt", "EukProt v3 TCS species list (CC BY 4.0)"),
     ("db/open_mgdb.duckdb", "CC BY 4.0 (derived from RefSeq PD + EukProt v3 TCS CC BY 4.0 + Pfam CC0)"),
     ("db/contigs.fna.bgz", "NCBI RefSeq (U.S. Gov PD)"),

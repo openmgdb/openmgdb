@@ -1,6 +1,6 @@
 services:
-  # One-time setup: pull and SHA256-verify the 56.71 GiB Core snapshot from public R2
-  # Usage: docker compose --profile setup run --rm pull
+  # One-time setup: pull and SHA256-verify the Core snapshot from public R2
+  # Usage: mkdir -p openmgdb-data && docker compose --profile setup run --rm pull
   pull:
     build: .
     profiles: ["setup"]
@@ -17,7 +17,16 @@ services:
     environment:
       OPENMGDB_ROOT: /data
       OPENMGDB_SEARCH_THREADS: ${OPENMGDB_SEARCH_THREADS:-8}
+      OPENMGDB_MAX_CONCURRENT_HEAVY: ${OPENMGDB_MAX_CONCURRENT_HEAVY:-2}
+      OPENMGDB_TIER1_CACHE_TTL_S: ${OPENMGDB_TIER1_CACHE_TTL_S:-604800}
       OPENMGDB_API_KEY: ${OPENMGDB_API_KEY:-}
+      OPENMGDB_ADMIN_TOKEN: ${OPENMGDB_ADMIN_TOKEN:-}
+      OPENMGDB_STRICT_EVAL_ONLY: ${OPENMGDB_STRICT_EVAL_ONLY:-0}
       OPENMGDB_BLIND_SALT: ${OPENMGDB_BLIND_SALT:-open-mgdb-blind-v1}
+      OPENMGDB_ALLOWED_HOSTS: ${OPENMGDB_ALLOWED_HOSTS:-}
+      OPENMGDB_ALLOWED_ORIGINS: ${OPENMGDB_ALLOWED_ORIGINS:-}
+      OPENMGDB_EMAIL: ${OPENMGDB_EMAIL:-}
+      NCBI_API_KEY: ${NCBI_API_KEY:-}
+      JGI_API_TOKEN: ${JGI_API_TOKEN:-}
     volumes:
       - ${OPENMGDB_DATA_DIR:-./openmgdb-data}:/data

@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 import httpx
 
+from . import __version__
 from .config import _default_root, env
 from .backends import sanitize_pdb_text, sanitize_text, validate_aa_sequence, validate_safe_id
 
@@ -28,6 +29,8 @@ UPSTREAM_HOSTS = {
     "ncbi_blast": ("https://blast.ncbi.nlm.nih.gov", 3.0),
     "ensembl": ("https://rest.ensembl.org", 0.25),
     "logan": ("https://logan-pub.s3.amazonaws.com", 0.5),
+    "rcsb": ("https://files.rcsb.org", 0.3),
+    "alphafold": ("https://alphafold.ebi.ac.uk", 0.3),
     "gtdb": ("https://gtdb-api.ecogenomic.org", 0.5),
     "foldseek_remote": ("https://search.foldseek.com/api", 3.0),
     "spire": ("https://spire.embl.de/api/v1", 0.5),
@@ -72,17 +75,24 @@ def sanitize_obj(obj: Any, max_str: int = 300, max_list: int = 40, depth: int = 
 class LiveProxyClient:
     """License-tiered live bioinformatics proxy client with strict SSRF, rate-limit, and sanitization guards."""
 
-    def __init__(self, root: Optional[Path] = None, tmp_dir: Optional[Path] = None, search_threads: int = 16):
+    def __init__(
+        self,
+        root: Optional[Path] = None,
+        tmp_dir: Optional[Path] = None,
+        search_threads: int = 16,
+        heavy_sem: Optional[threading.Semaphore] = None,
+    ):
         self._locks = {k: threading.Lock() for k in UPSTREAM_HOSTS}
         self._last_ts = {k: 0.0 for k in UPSTREAM_HOSTS}
         self._ncbi_key = os.environ.get("NCBI_API_KEY") or None
         self._jgi_token = os.environ.get("JGI_API_TOKEN") or None
         self._ebi_email = env("EMAIL", "openmgdb-eval@example.org")
-        self._ua = "openmgdb/0.3 (polite open-science/eval client)"
+        self._ua = f"openmgdb/{__version__} (polite open-science/eval client)"
         self._root = root or _default_root()
         self._tmp_dir = tmp_dir or (self._root / "tmp/runtime")
         self._tmp_dir.mkdir(parents=True, exist_ok=True)
         self._threads = search_threads
+        self._heavy_sem = heavy_sem or threading.Semaphore(2)
         self._env = os.environ.copy()
         self._env["PATH"] = f"{self._root / 'bin'}:{self._root / '.nix-tools/bin'}:{self._env.get('PATH', '')}"
 
@@ -111,6 +121,25 @@ class LiveProxyClient:
             r.raise_for_status()
             return r.json()
 
+    def _get_text(self, host_key: str, path: str, timeout: float = 20.0, max_bytes: int = MAX_RESP_BYTES * 3) -> str:
+        self._throttle(host_key)
+        base, _ = UPSTREAM_HOSTS[host_key]
+        if not path.startswith("/"):
+            raise ValueError("Internal path must start with /")
+        url = base + path
+        headers = {"User-Agent": self._ua}
+        with httpx.Client(timeout=timeout, follow_redirects=False, headers=headers) as client:
+            with client.stream("GET", url) as r:
+                r.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in r.iter_bytes(chunk_size=65536):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeError(f"Upstream {host_key} response exceeded {max_bytes} byte safety cap.")
+                    chunks.append(chunk)
+                return b"".join(chunks).decode("utf-8", errors="replace")
+
     # =========================================================================
     # TIER 1: PERMISSIVE LIVE APIs (PD / CC0 / CC BY 4.0 / Apache 2.0) -> CACHEABLE
     # =========================================================================
@@ -122,7 +151,7 @@ class LiveProxyClient:
         max_hits: int = 25,
     ) -> dict[str, Any]:
         """Search EMBL-EBI HMMER v1 phmmer over MGnify30 (billions of metagenomic proteins), UniProtKB, RefProt, SwissProt, or PDB."""
-        allowed = {"mgnify30_c2", "mgnify30_c5_fl", "mgnify30_c5_ppfam", "uniprot", "refprot", "swissprot", "refprot", "pdb", "rp15", "rp35", "rp55", "rp75"}
+        allowed = {"mgnify30_c2", "mgnify30_c5_fl", "mgnify30_c5_ppfam", "uniprot", "refprot", "swissprot", "pdb", "rp15", "rp35", "rp55", "rp75"}
         if database not in allowed:
             raise ValueError(f"Unsupported HMMER database '{database}'. Allowed: {sorted(allowed)}")
         aa = validate_aa_sequence(sequence)
@@ -141,6 +170,8 @@ class LiveProxyClient:
             while time.monotonic() < deadline:
                 time.sleep(2.0)
                 sr = client.get(f"{base}/result/{job_id}", params={"with_architecture": "false"})
+                if len(sr.content) > MAX_RESP_BYTES * 3:
+                    raise RuntimeError("EBI HMMER response exceeded safety cap.")
                 sr.raise_for_status()
                 body = sr.json()
                 status = str(body.get("status", "")).upper()
@@ -297,40 +328,12 @@ class LiveProxyClient:
         if mode == "lookup_id":
             eid = validate_safe_id(query, "ensembl_id")
             data = self._get_json("ensembl", f"/lookup/id/{eid}", params={"expand": 1})
-            transcripts = []
-            for t in (data.get("Transcript") or [])[:15]:
-                exons = t.get("Exon") or []
-                transcripts.append({
-                    "id": t.get("id"),
-                    "biotype": sanitize_text(t.get("biotype"), 60),
-                    "is_canonical": t.get("is_canonical"),
-                    "start": t.get("start"),
-                    "end": t.get("end"),
-                    "length": t.get("length"),
-                    "exon_count": len(exons),
-                    "exon_lengths": [int(e["end"]) - int(e["start"]) + 1 for e in exons[:30] if "start" in e and "end" in e],
-                    "translation_id": (t.get("Translation") or {}).get("id"),
-                    "translation_length_aa": (t.get("Translation") or {}).get("length"),
-                })
-            return sanitize_obj({
-                "mode": "lookup_id",
-                "id": data.get("id"),
-                "display_name": data.get("display_name"),
-                "species": data.get("species"),
-                "biotype": data.get("biotype"),
-                "seq_region_name": data.get("seq_region_name"),
-                "start": data.get("start"),
-                "end": data.get("end"),
-                "strand": data.get("strand"),
-                "description": data.get("description"),
-                "transcript_count": len(data.get("Transcript") or []),
-                "transcripts": transcripts,
-            }, max_str=260, max_list=30)
+            return self._format_ensembl_lookup(data, mode="lookup_id")
 
         if mode == "symbol":
             sym = validate_safe_id(query, "symbol")
             data = self._get_json("ensembl", f"/lookup/symbol/{sp}/{sym}", params={"expand": 1})
-            return self.lookup_ensembl(str(data.get("id", sym)), mode="lookup_id", species=sp) if data.get("id") else sanitize_obj(data)
+            return self._format_ensembl_lookup(data, mode="symbol") if isinstance(data, dict) and data.get("id") else sanitize_obj(data)
 
         if mode == "homology":
             eid = validate_safe_id(query, "ensembl_id")
@@ -363,6 +366,37 @@ class LiveProxyClient:
             "returned": len(rows[:30]) if isinstance(rows, list) else 0,
             "genes": sanitize_obj(rows[:30], max_str=200, max_list=30),
         }
+
+    def _format_ensembl_lookup(self, data: dict[str, Any], mode: str) -> dict[str, Any]:
+        transcripts = []
+        for t in (data.get("Transcript") or [])[:15]:
+            exons = t.get("Exon") or []
+            transcripts.append({
+                "id": t.get("id"),
+                "biotype": sanitize_text(t.get("biotype"), 60),
+                "is_canonical": t.get("is_canonical"),
+                "start": t.get("start"),
+                "end": t.get("end"),
+                "length": t.get("length"),
+                "exon_count": len(exons),
+                "exon_lengths": [int(e["end"]) - int(e["start"]) + 1 for e in exons[:30] if "start" in e and "end" in e],
+                "translation_id": (t.get("Translation") or {}).get("id"),
+                "translation_length_aa": (t.get("Translation") or {}).get("length"),
+            })
+        return sanitize_obj({
+            "mode": mode,
+            "id": data.get("id"),
+            "display_name": data.get("display_name"),
+            "species": data.get("species"),
+            "biotype": data.get("biotype"),
+            "seq_region_name": data.get("seq_region_name"),
+            "start": data.get("start"),
+            "end": data.get("end"),
+            "strand": data.get("strand"),
+            "description": data.get("description"),
+            "transcript_count": len(data.get("Transcript") or []),
+            "transcripts": transcripts,
+        }, max_str=260, max_list=30)
 
     def search_logan_run(
         self,
@@ -417,136 +451,137 @@ class LiveProxyClient:
                                 raise RuntimeError("Logan download exceeded byte cap.")
                             fout.write(chunk)
 
-            # Decompress via zstd (strictly shell=False)
-            subprocess.run(
-                ["zstd", "-d", "-q", "-f", str(zst_path), "-o", str(fa_path)],
-                shell=False, env=self._env, timeout=60, check=True,
-            )
-            zst_path.unlink(missing_ok=True)
+            # Decompress via zstd & optional 6-frame MMseqs2 under heavy concurrency cap
+            with self._heavy_sem:
+                subprocess.run(
+                    ["zstd", "-d", "-q", "-f", str(zst_path), "-o", str(fa_path)],
+                    shell=False, env=self._env, timeout=60, check=True,
+                )
+                zst_path.unlink(missing_ok=True)
 
-            # Fast contig summary stats
-            lengths = []
-            top_contigs = []
-            cur_id = None
-            cur_len = 0
-            with fa_path.open("r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if line.startswith(">"):
-                        if cur_id is not None:
-                            lengths.append(cur_len)
-                            if len(top_contigs) < 5 or cur_len > top_contigs[-1][0]:
-                                top_contigs.append((cur_len, cur_id))
-                                top_contigs.sort(reverse=True)
-                                top_contigs = top_contigs[:5]
-                        cur_id = line[1:].strip().split()[0]
-                        cur_len = 0
-                    else:
-                        cur_len += len(line.strip())
-                if cur_id is not None:
-                    lengths.append(cur_len)
-                    top_contigs.append((cur_len, cur_id))
-                    top_contigs.sort(reverse=True)
-                    top_contigs = top_contigs[:5]
+                # Fast contig summary stats
+                lengths = []
+                top_contigs = []
+                cur_id = None
+                cur_len = 0
+                with fa_path.open("r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if line.startswith(">"):
+                            if cur_id is not None:
+                                lengths.append(cur_len)
+                                if len(top_contigs) < 5 or cur_len > top_contigs[-1][0]:
+                                    top_contigs.append((cur_len, cur_id))
+                                    top_contigs.sort(reverse=True)
+                                    top_contigs = top_contigs[:5]
+                            cur_id = line[1:].strip().split()[0]
+                            cur_len = 0
+                        else:
+                            cur_len += len(line.strip())
+                    if cur_id is not None:
+                        lengths.append(cur_len)
+                        top_contigs.append((cur_len, cur_id))
+                        top_contigs.sort(reverse=True)
+                        top_contigs = top_contigs[:5]
 
-            total_bp = sum(lengths)
-            n50 = 0
-            if lengths:
-                acc_bp = 0
-                for l in sorted(lengths, reverse=True):
-                    acc_bp += l
-                    if acc_bp >= total_bp / 2:
-                        n50 = l
-                        break
+                total_bp = sum(lengths)
+                n50 = 0
+                if lengths:
+                    acc_bp = 0
+                    for l in sorted(lengths, reverse=True):
+                        acc_bp += l
+                        if acc_bp >= total_bp / 2:
+                            n50 = l
+                            break
 
-            out: dict[str, Any] = {
-                "found": True,
-                "sra_accession": acc,
-                "assembly_type": assembly_type,
-                "compressed_bytes": dl,
-                "contig_count": len(lengths),
-                "total_bp": total_bp,
-                "n50_bp": n50,
-                "longest_contigs": [{"contig_id": sanitize_text(cid, 80), "length_bp": clen} for clen, cid in top_contigs],
-            }
+                out: dict[str, Any] = {
+                    "found": True,
+                    "sra_accession": acc,
+                    "assembly_type": assembly_type,
+                    "compressed_bytes": dl,
+                    "contig_count": len(lengths),
+                    "total_bp": total_bp,
+                    "n50_bp": n50,
+                    "longest_contigs": [{"contig_id": sanitize_text(cid, 80), "length_bp": clen} for clen, cid in top_contigs],
+                }
 
-            if aa is not None and lengths:
-                q_faa = work / "query.faa"
-                q_faa.write_text(f">query\n{aa}\n")
-                q_db = work / "q_db"
-                t_db = work / "t_db"
-                res_db = work / "res_db"
-                mm_tmp = work / "mm_tmp"
-                mm_tmp.mkdir()
-                out_tsv = work / "hits.tsv"
+                if aa is not None and lengths:
+                    q_faa = work / "query.faa"
+                    q_faa.write_text(f">query\n{aa}\n")
+                    q_db = work / "q_db"
+                    t_db = work / "t_db"
+                    res_db = work / "res_db"
+                    mm_tmp = work / "mm_tmp"
+                    mm_tmp.mkdir()
+                    out_tsv = work / "hits.tsv"
 
-                # 6-frame translated MMseqs2 search: protein query vs nucleotide contigs!
-                subprocess.run(["mmseqs", "createdb", str(q_faa), str(q_db), "-v", "0"], shell=False, env=self._env, timeout=30, check=True)
-                subprocess.run(["mmseqs", "createdb", str(fa_path), str(t_db), "--dbtype", "2", "-v", "0"], shell=False, env=self._env, timeout=60, check=True)
-                subprocess.run([
-                    "mmseqs", "search", str(q_db), str(t_db), str(res_db), str(mm_tmp),
-                    "--search-type", "2", "--threads", str(self._threads),
-                    "-e", str(evalue), "--max-seqs", str(max_hits * 2), "-v", "0",
-                ], shell=False, env=self._env, timeout=120, check=True)
-                subprocess.run([
-                    "mmseqs", "convertalis", str(q_db), str(t_db), str(res_db), str(out_tsv),
-                    "--format-output", "target,fident,alnlen,qstart,qend,tstart,tend,tlen,evalue,bits",
-                    "--threads", str(self._threads), "-v", "0",
-                ], shell=False, env=self._env, timeout=60, check=True)
+                    # 6-frame translated MMseqs2 search: protein query vs nucleotide contigs!
+                    subprocess.run(["mmseqs", "createdb", str(q_faa), str(q_db), "-v", "0"], shell=False, env=self._env, timeout=30, check=True)
+                    subprocess.run(["mmseqs", "createdb", str(fa_path), str(t_db), "--dbtype", "2", "-v", "0"], shell=False, env=self._env, timeout=60, check=True)
+                    subprocess.run([
+                        "mmseqs", "search", str(q_db), str(t_db), str(res_db), str(mm_tmp),
+                        "--search-type", "2", "--threads", str(self._threads),
+                        "-e", str(evalue), "--max-seqs", str(max_hits * 2), "-v", "0",
+                    ], shell=False, env=self._env, timeout=120, check=True)
+                    subprocess.run([
+                        "mmseqs", "convertalis", str(q_db), str(t_db), str(res_db), str(out_tsv),
+                        "--format-output", "target,fident,alnlen,qstart,qend,tstart,tend,tlen,evalue,bits",
+                        "--threads", str(self._threads), "-v", "0",
+                    ], shell=False, env=self._env, timeout=60, check=True)
 
-                hits = []
-                hit_ids = set()
-                if out_tsv.exists():
-                    with out_tsv.open() as f:
-                        for line in f:
-                            parts = line.rstrip("\n").split("\t")
-                            if len(parts) < 10:
-                                continue
-                            tid = sanitize_text(parts[0], 80)
-                            ts, te = int(parts[5]), int(parts[6])
-                            hits.append({
-                                "contig_id": tid,
-                                "fident": round(float(parts[1]), 4),
-                                "alnlen_aa": int(parts[2]),
-                                "qstart_aa": int(parts[3]),
-                                "qend_aa": int(parts[4]),
-                                "tstart_bp": min(ts, te),
-                                "tend_bp": max(ts, te),
-                                "strand": "+" if ts <= te else "-",
-                                "contig_len_bp": int(parts[7]),
-                                "evalue": float(parts[8]),
-                                "bits": float(parts[9]),
-                            })
-                            hit_ids.add(parts[0])
-                            if len(hits) >= max_hits:
-                                break
+                    hits = []
+                    hit_ids = set()
+                    if out_tsv.exists():
+                        with out_tsv.open() as f:
+                            for line in f:
+                                parts = line.rstrip("\n").split("\t")
+                                if len(parts) < 10:
+                                    continue
+                                tid = sanitize_text(parts[0], 80)
+                                ts, te = int(parts[5]), int(parts[6])
+                                hits.append({
+                                    "contig_id": tid,
+                                    "fident": round(float(parts[1]), 4),
+                                    "alnlen_aa": int(parts[2]),
+                                    "qstart_aa": int(parts[3]),
+                                    "qend_aa": int(parts[4]),
+                                    "tstart_bp": min(ts, te),
+                                    "tend_bp": max(ts, te),
+                                    "strand": "+" if ts <= te else "-",
+                                    "contig_len_bp": int(parts[7]),
+                                    "evalue": float(parts[8]),
+                                    "bits": float(parts[9]),
+                                })
+                                hit_ids.add(parts[0])
+                                if len(hits) >= max_hits:
+                                    break
 
-                # Attach DNA snippet (up to 4kb) for top 3 matched contigs
-                if hit_ids:
-                    top3_ids = {h["contig_id"] for h in hits[:3]}
-                    seqs = {}
-                    cur = None
-                    buf = []
-                    with fa_path.open("r", encoding="utf-8", errors="replace") as f:
-                        for line in f:
-                            if line.startswith(">"):
-                                if cur in top3_ids:
-                                    seqs[cur] = "".join(buf)
-                                cur = line[1:].strip().split()[0]
-                                buf = []
-                            elif cur in top3_ids:
-                                buf.append(line.strip())
-                        if cur in top3_ids:
-                            seqs[cur] = "".join(buf)
-                    for h in hits[:3]:
-                        seq = seqs.get(h["contig_id"], "")
-                        if seq:
-                            s0 = max(0, h["tstart_bp"] - 500)
-                            e0 = min(len(seq), h["tend_bp"] + 500)
-                            h["dna_snippet"] = seq[s0:e0][:4000]
+                    # Attach DNA snippet (up to 4kb) for top 3 matched contigs
+                    if hit_ids:
+                        top3_ids = {h["contig_id"] for h in hits[:3]}
+                        seqs = {}
+                        cur = None
+                        buf = []
+                        with fa_path.open("r", encoding="utf-8", errors="replace") as f:
+                            for line in f:
+                                if line.startswith(">"):
+                                    if cur in top3_ids:
+                                        seqs[cur] = "".join(buf)
+                                    cur = line[1:].strip().split()[0]
+                                    buf = []
+                                elif cur in top3_ids:
+                                    buf.append(line.strip())
+                            if cur in top3_ids:
+                                seqs[cur] = "".join(buf)
+                        for h in hits[:3]:
+                            seq = seqs.get(h["contig_id"], "")
+                            if seq:
+                                s0 = max(0, h["tstart_bp"] - 500)
+                                e0 = min(len(seq), h["tend_bp"] + 500)
+                                h["dna_snippet"] = seq[s0:e0][:4000]
 
-                out["query_length_aa"] = len(aa)
-                out["hit_count"] = len(hits)
-                out["hits"] = hits
+                    out["query_length_aa"] = len(aa)
+                    out["hit_count"] = len(hits)
+                    out["hits"] = hits
 
             return out
         finally:
@@ -652,6 +687,8 @@ class LiveProxyClient:
         limit = max(1, min(50, int(limit)))
         q = sanitize_query_str(query, "query", 200)
         if "=" not in q and " " not in q:
+            if '"' in q:
+                raise ValueError("Bare ENA query tokens must not contain quotes.")
             if q.startswith(("PRJ", "ERP", "SRP", "DRP")):
                 q = f'study_accession="{q}"'
             elif q.startswith(("SRR", "ERR", "DRR")):
@@ -822,22 +859,16 @@ class LiveProxyClient:
             payload_q = sanitize_pdb_text(q_raw)
         elif re.match(r"^[0-9][A-Za-z0-9]{3}$", q_raw):
             pdb_id = q_raw.upper()
-            with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": self._ua}) as c_pdb:
-                rp = c_pdb.get(f"https://files.rcsb.org/download/{pdb_id}.pdb")
-                rp.raise_for_status()
-                payload_q = sanitize_pdb_text(rp.text)
+            payload_q = sanitize_pdb_text(self._get_text("rcsb", f"/download/{pdb_id}.pdb"))
         elif re.match(r"^[OPQ][0-9][A-Z0-9]{3}[0-9]$|^[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}$", q_raw.upper()):
             acc = q_raw.upper()
-            with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": self._ua}) as c_af:
-                meta = c_af.get(f"https://alphafold.ebi.ac.uk/api/prediction/{acc}")
-                meta.raise_for_status()
-                arr = meta.json()
-                pdb_url = arr[0]["pdbUrl"] if isinstance(arr, list) and arr else ""
-                if not pdb_url.startswith("https://alphafold.ebi.ac.uk/files/"):
-                    raise ValueError(f"No AlphaFold PDB file available for {acc}")
-                rp = c_af.get(pdb_url)
-                rp.raise_for_status()
-                payload_q = sanitize_pdb_text(rp.text)
+            arr = self._get_json("alphafold", f"/api/prediction/{acc}")
+            pdb_url = arr[0]["pdbUrl"] if isinstance(arr, list) and arr and isinstance(arr[0], dict) else ""
+            af_prefix = "https://alphafold.ebi.ac.uk/files/"
+            if not isinstance(pdb_url, str) or not pdb_url.startswith(af_prefix):
+                raise ValueError(f"No AlphaFold PDB file available for {acc}")
+            af_rel_file = validate_safe_id(pdb_url[len(af_prefix):], "alphafold_pdb_filename")
+            payload_q = sanitize_pdb_text(self._get_text("alphafold", f"/files/{af_rel_file}"))
         else:
             raise ValueError("proxy_foldseek_remote requires raw PDB text (ATOM lines), a 4-char PDB ID (e.g. 1CRN), or a UniProt accession (e.g. P0A799). For raw AA sequences, use local search_structure (ProstT5).")
 

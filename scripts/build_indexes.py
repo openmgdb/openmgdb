@@ -30,7 +30,11 @@ from typing import Dict, List, Optional, Tuple
 
 import duckdb
 
-ROOT = Path.home() / "src/openmgdb"
+ROOT = Path(
+    os.environ.get("OPENMGDB_ROOT")
+    or os.environ.get("OPEN_MGDB_ROOT")
+    or Path(__file__).resolve().parent.parent
+).resolve()
 DATA = ROOT / "data"
 DB_DIR = ROOT / "db"
 TMP_DIR = ROOT / "tmp/build"

@@ -67,11 +67,19 @@ RUN set -euo pipefail; \
     foldseek version >/dev/null
 
 WORKDIR /app
-COPY pyproject.toml LICENSE ATTRIBUTION.md THIRD_PARTY_LICENSES.md ./
+COPY pyproject.toml LICENSE ATTRIBUTION.md THIRD_PARTY_LICENSES.md README.md ./
 COPY src ./src
 COPY scripts/pull_from_r2.py ./scripts/pull_from_r2.py
 
-RUN pip install --no-cache-dir . && mkdir -p /data
+ARG UID=1000
+ARG GID=1000
+RUN pip install --no-cache-dir . \
+    && groupadd -g "${GID}" openmgdb \
+    && useradd -m -u "${UID}" -g "${GID}" -s /bin/bash openmgdb \
+    && mkdir -p /data \
+    && chown -R openmgdb:openmgdb /app /data
+
+USER openmgdb
 
 EXPOSE 8765
 

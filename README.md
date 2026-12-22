@@ -14,19 +14,21 @@ So we built `openmgdb`: a local, open-source counterpart you can run on your own
 
 Rebuilding a useful bioinformatics backend from raw public archives is mostly slow plumbing and licensing cleanup. We packaged that work so you don't have to repeat it.
 
-First, the **56.71 GiB Core snapshot on public Cloudflare R2** (`https://data.openmgdb.com`) ships with all the heavy search and random-access indexes already built. Raw protein sequences are only ~2.5 GiB; almost all the rest is precomputed indexes so queries return in milliseconds to seconds instead of scanning flat files or waiting on public web queues: a prebuilt MMseqs2 k-mer prefilter index for sub-second searches across 7.23M proteins, a DuckDB database indexing genomes, clusters, Pfam annotations, and `dN/dS` scores, BGZF + `.fai`/`.gzi` indexed contigs and CDS for random-access DNA slicing, and four local Foldseek 3D structure databases plus ProstT5 weights. On top of that, a local SQLite cache deduplicates repeated queries across eval runs (~1 ms on cache hits). `scripts/pull_from_r2.py` downloads, resumes, and SHA256-verifies the whole snapshot in one step.
+First, the **69.88 GiB Core snapshot on public Cloudflare R2** (`https://data.openmgdb.com`) ships with all the heavy search and random-access indexes already built. Raw protein sequences are only ~2.5 GiB; almost all the rest is precomputed indexes so queries return in milliseconds to seconds instead of scanning flat files or waiting on public web queues: prebuilt MMseqs2 k-mer prefilter indexes for sub-second searches across 7.23M proteins and 5.00M cluster representatives, a DuckDB database indexing genomes, clusters, Pfam annotations, and `dN/dS` scores, BGZF + `.fai`/`.gzi` indexed contigs and CDS for random-access DNA slicing, and four local Foldseek 3D structure databases plus ProstT5 weights and CATH50 superfamily mappings. On top of that, a local SQLite cache deduplicates repeated queries (~1 ms on cache hits). `scripts/pull_from_r2.py` downloads, resumes, and SHA256-verifies the whole snapshot in one step.
 
 Second, the **license split is enforced in code**. Public biology databases mix Public Domain, CC0, and CC BY 4.0 datasets with ShareAlike (`CC BY-SA 4.0`, like GTDB and ESM Atlas) and custom institutional policies (like DOE JGI). Dropping ShareAlike records into a compiled snapshot creates downstream legal headaches. Instead, `openmgdb` separates its 23 tools into three tiers: the local Core snapshot (Tier 0) and local SQLite cache for live permissive APIs (Tier 1) only ever hold permissive data, while ShareAlike and custom-terms archives (Tier 2) are wired as live pass-through proxies with caching disabled.
 
-Third, the **binaries and guardrails are packaged**. `Dockerfile` and `flake.nix` pin checksum-verified builds of `MMseqs2`, `Foldseek`, `samtools`, `bgzip`, and `zstd` for Linux and macOS. Upstream biological archives also contain arbitrary user-submitted text (study notes, organism fields, PDB headers), so the server recursively sanitizes upstream metadata before handing it to a model, strips PDB inputs to `ATOM`/`HETATM` coordinate lines, never calls `shell=True`, pins outbound HTTP to a hardcoded host allowlist, and binds to `127.0.0.1` by default.
+Third, the **binaries and guardrails are packaged**. `Dockerfile` and `flake.nix` pin checksum-verified builds of `MMseqs2`, `Foldseek`, `samtools`, `bgzip`, and `zstd` for Linux and macOS. Upstream biological archives also contain arbitrary user-submitted text (study notes, organism fields, PDB headers), so the server recursively sanitizes upstream metadata before handing it to a model, strips PDB inputs to `ATOM`/`HETATM` coordinate lines, never calls `shell=True`, pins outbound HTTP to a hardcoded host allowlist without redirects, limits concurrent heavy search subprocesses, enables Host/Origin DNS-rebinding protection by default, and binds to `127.0.0.1` by default.
 
 ## Tools and license tiers (23 MCP tools)
 
 | Tier | Tools | Licenses | Storage / Cache |
 |---|---|---|---|
 | **0. Local Core** (8) | `search_sequence`, `search_structure`, `get_genomic_neighborhood`, `get_protein_family`, `get_protein_details`, `get_contig_dna`, `explore_clusters`, `get_run_budget` | U.S. Gov PD, CC0, CC BY 4.0, MIT, AFL-3.0 | Frozen R2 snapshot + local SQLite cache |
-| **1. Permissive Live APIs** (11) | `search_hmmer_global` (MGnify30, UniProtKB), `search_ncbi_blast` (`nr`/RefSeq), `search_logan_run` (AWS Logan S3 + local 6-frame `MMseqs2`), `lookup_ensembl`, `lookup_uniprot`, `lookup_interpro`, `search_ena_sra`, `lookup_ncbi`, `search_mgnify`, `search_pride`, `search_literature` | PD, CC0, CC BY 4.0, Apache 2.0, INSDC / NIH Open Data | Cached locally in SQLite; not bundled in R2 |
+| **1. Permissive Live APIs** (11) | `search_hmmer_global` (MGnify30, UniProtKB), `search_ncbi_blast` (`nr`/RefSeq), `search_logan_run` (AWS Logan S3 + local 6-frame `MMseqs2`), `lookup_ensembl`, `lookup_uniprot`, `lookup_interpro`, `search_ena_sra`, `lookup_ncbi`, `search_mgnify`, `search_pride`, `search_literature` | PD, CC0, CC BY 4.0, Apache 2.0, INSDC / NIH Open Data | Cached locally in SQLite (7-day default TTL); not bundled in R2 |
 | **2. ShareAlike / Custom** (4) | `proxy_gtdb`, `proxy_foldseek_remote` (ESM Atlas, AFDB50, BFMD, GMGCL), `proxy_spire`, `proxy_jgi_portal` | CC BY-SA 4.0, DOE JGI Data Policy | Live pass-through only (`cacheable=False` enforced) |
+
+> **No 70 GiB download required to try Tier 1 & 2:** You can start the server immediately without pulling the Core snapshot; `/health` reports `local_core_ready: false` while all 15 live Tier 1 and Tier 2 tools remain callable (note `search_logan_run` still requires local `zstd` and `mmseqs`).
 
 ### Core snapshot `v0.3` (`open-mgdb-v0.3-676c3574c360`)
 
@@ -36,16 +38,16 @@ Third, the **binaries and guardrails are packaged**. `Dockerfile` and `flake.nix
   - Archaea: 120 genera (314,693 proteins)
   - Eukaryota: 211 species (4,975,266 proteins: 196 EukProt v3 TCS + 15 RefSeq protists)
 - **5,000,437 clusters** (30% identity, 80% coverage), including 38,922 unannotated clusters with `>=5` members, 28,996 cross-domain clusters, and 263,032 clusters with Nei-Gojobori `dN/dS`.
-- **Prebuilt indexes on disk (56.71 GiB total**, 198 SHA256-verified files + 21 relative symlinks, [`LATEST.json`](https://data.openmgdb.com/LATEST.json)):
-  - `24.42 GiB`: MMseqs2 protein database + prebuilt k-mer prefilter index (`proteins_db.idx`)
-  - `24.48 GiB`: 4 local Foldseek 3D DBs (`pdb`, `afdb_sp`, `cath50`, `bfvd`, `22.23 GiB`) + `ProstT5` weights (`2.25 GiB`) for sequence-to-structure search
+- **Prebuilt indexes on disk (69.88 GiB total**, 202 SHA256-verified files + 21 relative symlinks, [`LATEST.json`](https://data.openmgdb.com/LATEST.json)):
+  - `37.59 GiB`: MMseqs2 protein + cluster-representative databases and prebuilt k-mer prefilter indexes (`proteins_db.idx`, `reps_db.idx`)
+  - `24.48 GiB`: 4 local Foldseek 3D DBs (`pdb`, `afdb_sp`, `cath50`, `bfvd`, `22.23 GiB`), `ProstT5` weights (`2.25 GiB`), and CATH50 superfamily mappings (`1.5 MiB`)
   - `3.77 GiB`: DuckDB analytical database (`open_mgdb.duckdb`) for fast neighborhood, family, and cluster filtering
-  - `2.70 GiB`: raw protein FASTA (`2.52 GiB`) and Pfam-A profiles (`0.18 GiB`)
+  - `2.71 GiB`: raw protein FASTA (`2.52 GiB`) and Pfam-A profiles (`0.18 GiB`)
   - `1.33 GiB`: BGZF-compressed + `.fai`/`.gzi`-indexed contigs and CDS for O(1) genomic window slicing
 
 ## Quickstart
 
-Plan for ~65 GiB of free disk space and 16+ GiB RAM.
+Plan for ~80 GiB of free disk space and 16+ GiB RAM for the full local Core snapshot.
 
 ### Docker Compose
 
@@ -53,7 +55,10 @@ Plan for ~65 GiB of free disk space and 16+ GiB RAM.
 git clone https://github.com/openmgdb/openmgdb.git
 cd openmgdb
 
-# Pull and verify the 56.71 GiB Core snapshot into ./openmgdb-data (resumes if interrupted)
+# Create data directory (keeps non-root ownership on Linux)
+mkdir -p openmgdb-data
+
+# Pull and verify the 69.88 GiB Core snapshot into ./openmgdb-data (resumes if interrupted)
 docker compose --profile setup run --rm pull
 
 # Start the MCP + REST server on http://127.0.0.1:8765/mcp
@@ -72,7 +77,7 @@ nix develop
 uv venv --python python3 .venv
 uv pip install --python .venv/bin/python -e .
 
-# Optional preview before downloading 56.71 GiB
+# Optional preview before downloading 69.88 GiB
 .venv/bin/python scripts/pull_from_r2.py --dest . --dry-run
 .venv/bin/python scripts/pull_from_r2.py --dest .
 
@@ -83,24 +88,88 @@ uv pip install --python .venv/bin/python -e .
 
 If you already have `mmseqs`, `foldseek`, `samtools`, `bgzip`, `zstd`, and Python `>=3.12`, run `uv pip install -e .` and pull the snapshot with `scripts/pull_from_r2.py --dest .`.
 
-To rebuild a snapshot directly from RefSeq, EukProt v3 TCS, Pfam-A, and Foldseek instead of using our R2 mirror, enter `nix develop .#build` (or install `hmmer`, `mafft`, `pigz`, `aria2`) and run:
+To rebuild the Core snapshot directly from upstream archives instead of using the R2 mirror, enter `nix develop .#build` (or install `hmmer`, `mafft`, `pigz`, `aria2`) and prepare the external annotation/structure inputs first:
+
+1. Download Pfam-A (`Pfam-A.seed.gz` converted to an MMseqs2 profile DB at `data/pfam/pfam_a_seed`, plus `data/pfam/Pfam-A.clans.tsv.gz`).
+2. Download EukProt v3 TCS proteomes into `data/eukprot/fastas/` (and `data/eukprot/TCS.txt`).
+3. Download Foldseek local databases (`foldseek databases PDB/Alphafold/Swiss-Prot/CATH50/BFVD/ProstT5`) into `data/structures/` and CATH domain superfamilies to `data/cath/cath50_superfamilies.tsv.gz`.
+4. Run the cohort selection, indexing, and EukProt ingestion scripts (`select_and_download.py` automatically downloads NCBI RefSeq assembly summaries if missing):
 
 ```bash
-.venv/bin/python scripts/select_and_download.py
-.venv/bin/python scripts/build_indexes.py
-.venv/bin/python scripts/ingest_eukprot.py
+OPENMGDB_ROOT="$PWD" .venv/bin/python scripts/select_and_download.py
+OPENMGDB_ROOT="$PWD" .venv/bin/python scripts/build_indexes.py
+OPENMGDB_ROOT="$PWD" .venv/bin/python scripts/ingest_eukprot.py
 ```
 
-### Connecting a client
+## Connecting an MCP client
+
+Verify the server is healthy:
 
 ```bash
 curl http://127.0.0.1:8765/health
 ```
 
-- Streamable HTTP MCP: `http://127.0.0.1:8765/mcp`
-- Local stdio MCP: `.venv/bin/openmgdb stdio`
-- Remote server over SSH: `ssh -N -L 8765:127.0.0.1:8765 <host>`
-- Optional auth: set `OPENMGDB_API_KEY=<secret>` to require `Authorization: Bearer <secret>` (except `/health`).
+- **Streamable HTTP MCP:** `http://127.0.0.1:8765/mcp`
+- **Local stdio MCP:** `OPENMGDB_ROOT=/path/to/openmgdb /path/to/openmgdb/.venv/bin/openmgdb stdio` (when run from inside the repo/data directory, `OPENMGDB_ROOT` is auto-detected)
+- **Remote server over SSH:** `ssh -N -L 8765:127.0.0.1:8765 <host>`
+
+### Example client configurations
+
+**Streamable HTTP (Claude Code / Cursor / MCP HTTP clients):**
+
+```json
+{
+  "mcpServers": {
+    "openmgdb": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+**Local stdio (Claude Desktop / local MCP clients):**
+
+```json
+{
+  "mcpServers": {
+    "openmgdb": {
+      "command": "/path/to/openmgdb/.venv/bin/openmgdb",
+      "args": ["stdio"],
+      "env": {
+        "OPENMGDB_ROOT": "/path/to/openmgdb"
+      }
+    }
+  }
+}
+```
+
+## Configuration & CLI
+
+| Environment Variable | Default | Purpose |
+|---|---|---|
+| `OPENMGDB_ROOT` | CWD (if DB/repo present) else `~/src/openmgdb` | Data & index root directory |
+| `OPENMGDB_SEARCH_THREADS` | `16` (`8` in Docker) | Threads per MMseqs2 / Foldseek invocation |
+| `OPENMGDB_MAX_CONCURRENT_HEAVY` | `2` | Semaphore cap on simultaneous MMseqs2 / Foldseek / Logan runs |
+| `OPENMGDB_TIER1_CACHE_TTL_S` | `604800` (7 days) | Cache TTL in seconds for Tier 1 live APIs (`0` = never expire; locked eval runs never expire) |
+| `OPENMGDB_API_KEY` | unset | Require `Authorization: Bearer <secret>` on all routes except `/health` |
+| `OPENMGDB_ADMIN_TOKEN` | unset | Require `X-Admin-Token: <secret>` on `/stats`, `/runs*`, and `/cache/stats` |
+| `OPENMGDB_STRICT_EVAL_ONLY` | `0` | Reject any `/mcp` call not bound to a pre-registered locked run token |
+| `OPENMGDB_BLIND_SALT` | `open-mgdb-blind-v1` | HMAC salt for blinded contig/assembly IDs (set a private random secret for real evals) |
+| `OPENMGDB_ALLOWED_HOSTS` | localhost / `127.0.0.1` | Comma-separated extra `Host` values allowed by DNS-rebinding protection (e.g. `mcp.example.com:8765`) |
+| `OPENMGDB_ALLOWED_ORIGINS` | localhost / `127.0.0.1` | Comma-separated extra `Origin` values allowed on HTTP/MCP requests |
+| `OPENMGDB_EMAIL` | `openmgdb-eval@example.org` | Contact email sent to NCBI QBLAST (set your own email for heavy Tier 1 use) |
+| `NCBI_API_KEY` | unset | Optional NCBI E-utilities API key for higher Entrez rate limits |
+| `JGI_API_TOKEN` | unset | Optional DOE JGI portal token for `proxy_jgi_portal` |
+
+CLI commands (`openmgdb --help`):
+
+- `openmgdb serve [--host 127.0.0.1] [--port 8765] [--stateless]`: run Streamable HTTP MCP + REST server
+- `openmgdb stdio`: run MCP over stdio
+- `openmgdb smoke-test`: run local end-to-end backend smoke checks against the Core snapshot
+- `openmgdb stats [--run-id ID]`: print global or per-run telemetry and cache stats
+- `openmgdb create-run --run-id ID [--locked] [--issue-token] [--ttl-seconds N] ...`: pre-register an eval run
+- `openmgdb clear-cache [--tool NAME]`: purge cached responses from `db/telemetry.sqlite`
 
 ## Running evals
 
@@ -109,6 +178,7 @@ Pass optional per-run HTTP headers to `/mcp` to log traces, enforce budgets, and
 | Header | Values | Behavior |
 |---|---|---|
 | `X-Eval-Run-Id` | string | Groups calls under one run in `db/telemetry.sqlite` |
+| `X-Eval-Run-Token` | hex string | Required for locked runs created with `issue_token: true` |
 | `X-Eval-Model` | string | Recorded on every call trace |
 | `X-Eval-Name` | string | Benchmark name |
 | `X-Eval-Mode` | `local-only` \| `permissive-only` \| `full-coverage` | Restricts which tiers are callable |
@@ -116,14 +186,28 @@ Pass optional per-run HTTP headers to `/mcp` to log traces, enforce budgets, and
 | `X-Eval-Budget-Calls` | integer (`0` = unlimited) | Hard call limit (`BUDGET_EXHAUSTED_CALLS`) |
 | `X-Eval-Budget-Compute-Ms` | integer (`0` = unlimited) | Compute cap; cache hits return in ~1 ms while still billing original backend latency |
 
-REST endpoints for eval harnesses:
+REST endpoints for eval harnesses (protected by `X-Admin-Token` when `OPENMGDB_ADMIN_TOKEN` is set):
 
-- `GET /health`: snapshot version, row counts, loaded 3D DBs
+- `GET /health`: snapshot version, readiness flags, row counts, loaded 3D DBs
 - `GET /stats`: cache hit rate, call totals, recent runs
-- `POST /runs`: pre-register a run with fixed budgets
+- `POST /runs`: pre-register a run with locked policies, budgets, `issue_token`, and optional `ttl_seconds`
+- `POST /runs/{run_id}/close`: permanently close a run so its token can no longer execute tool calls
 - `GET /runs/{run_id}`: per-tool counts and remaining budget
 - `GET /runs/{run_id}/export.jsonl`: full JSONL call trace
 - `GET /cache/stats`: cache entries and hit rates by tool
+
+## Testing
+
+```bash
+# Offline unit and security tests (no R2 download or internet access required)
+uv pip install -e ".[dev]"
+pytest -v
+
+# Live integration tests against a running server with the Core snapshot
+python scripts/test_mcp_http.py http://127.0.0.1:8765
+python scripts/test_tiered_coverage.py http://127.0.0.1:8765
+python scripts/test_openmgdb.py http://127.0.0.1:8765
+```
 
 ## License and attribution
 

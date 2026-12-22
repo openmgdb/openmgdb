@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import uuid
 
@@ -14,8 +15,21 @@ from mcp.client.streamable_http import streamable_http_client
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
 
 
+def _auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    hdrs: dict[str, str] = {}
+    api_key = os.environ.get("OPENMGDB_API_KEY") or os.environ.get("OPEN_MGDB_API_KEY")
+    admin_tok = os.environ.get("OPENMGDB_ADMIN_TOKEN") or os.environ.get("OPEN_MGDB_ADMIN_TOKEN")
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
+    if admin_tok:
+        hdrs["X-Admin-Token"] = admin_tok
+    if extra:
+        hdrs.update(extra)
+    return hdrs
+
+
 async def run_session(headers: dict[str, str], coro):
-    async with httpx.AsyncClient(headers=headers, timeout=120.0) as http_client:
+    async with httpx.AsyncClient(headers=_auth_headers(headers), timeout=120.0) as http_client:
         async with streamable_http_client(f"{BASE}/mcp", http_client=http_client) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -23,8 +37,9 @@ async def run_session(headers: dict[str, str], coro):
 
 
 def parse_res(res) -> dict:
-    if getattr(res, "structuredContent", None):
-        return res.structuredContent
+    sc = getattr(res, "structured_content", None) or getattr(res, "structuredContent", None)
+    if sc:
+        return sc
     for c in res.content:
         if getattr(c, "text", None):
             return json.loads(c.text)
@@ -37,7 +52,7 @@ async def main():
     async def test_full(s: ClientSession):
         tools = sorted(t.name for t in (await s.list_tools()).tools)
         print(f"[1] Registered {len(tools)} MCP tools: {tools}")
-        assert len(tools) == 19, f"Expected 19 tools, got {len(tools)}"
+        assert len(tools) == 23, f"Expected 23 tools, got {len(tools)}"
 
         # --- Tier 1 Permissive Live (MUST cache!) ---
         u1 = parse_res(await s.call_tool("lookup_uniprot", {"query": "P0A799"}))
@@ -97,7 +112,7 @@ async def main():
     await run_session({"X-Eval-Run-Id": run_full, "X-Eval-Model": "tier-test", "X-Eval-Mode": "full-coverage"}, test_full)
 
     # Verify SQLite cache has ZERO proxy_* entries!
-    async with httpx.AsyncClient(timeout=20.0) as c:
+    async with httpx.AsyncClient(headers=_auth_headers(), timeout=20.0) as c:
         cs = (await c.get(f"{BASE}/cache/stats")).json()
         cached_tools = {x["tool_name"] for x in cs["cache_by_tool"]}
         leaked = [t for t in cached_tools if t.startswith("proxy_")]

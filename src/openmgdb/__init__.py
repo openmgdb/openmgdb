@@ -1,2 +1,2 @@
-"""openmgdb: Local metagenomic/genomic protein & structure DB + caching/telemetry MCP server."""
-__version__ = "0.1.0"
+"""openmgdb: Self-hostable, license-tiered bioinformatics database and MCP server."""
+__version__ = "0.5.0"

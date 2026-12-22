@@ -47,6 +47,18 @@ def validate_safe_id(val: str, field: str = "id") -> str:
     return s
 
 
+def looks_like_protein_id(val: str) -> bool:
+    """Distinguish protein/accession IDs from raw amino-acid sequences (including 15-80 AA peptides)."""
+    s = (val or "").strip()
+    if not s or len(s) > 80 or not RE_SAFE_ID.match(s):
+        return False
+    # All openmgdb/RefSeq/EukProt protein IDs contain digits or delimiters (._-);
+    # raw amino-acid sequences are purely alphabetic letters.
+    if any(ch.isdigit() or ch in "._-" for ch in s):
+        return True
+    return len(s) < 15
+
+
 def validate_aa_sequence(seq: str) -> str:
     # Accept raw AA or single-record FASTA (ignore header line if present)
     lines = [l.strip() for l in (seq or "").strip().splitlines() if l.strip()]
@@ -77,7 +89,7 @@ def sanitize_pdb_text(pdb_text: str) -> str:
 class OpenMGDBBackend:
     """Read-only analytical & search engine over DuckDB, bgzipped FASTAs, MMseqs2, and Foldseek."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, heavy_sem: Optional[threading.Semaphore] = None):
         self.s = settings
         self._env = os.environ.copy()
         extra_path = f"{self.s.root / 'bin'}:{self.s.root / '.nix-tools/bin'}"
@@ -86,10 +98,16 @@ class OpenMGDBBackend:
         self.db_version = self._load_db_version()
         self._cath_lock = threading.Lock()
         self._cath_map: Optional[dict[str, str]] = None
+        self.heavy_sem = heavy_sem or threading.Semaphore(self.s.max_concurrent_heavy)
 
     def _con(self) -> duckdb.DuckDBPyConnection:
         con = getattr(self._tls, "duck", None)
         if con is None:
+            if not self.s.duckdb_path.exists():
+                raise RuntimeError(
+                    f"Local Core snapshot not found at {self.s.duckdb_path}. "
+                    "Pull it with `scripts/pull_from_r2.py` (or set OPENMGDB_ROOT)."
+                )
             con = duckdb.connect(str(self.s.duckdb_path), read_only=True)
             con.execute("PRAGMA threads=4;")
             self._tls.duck = con
@@ -163,9 +181,6 @@ class OpenMGDBBackend:
         )
 
     def get_db_info(self) -> dict[str, Any]:
-        con = self._con()
-        meta = dict(con.execute("SELECT key, value FROM metadata").fetchall())
-        stats = json.loads(meta.get("stats_json", "{}"))
         struct_dbs = {
             "pdb": self.s.foldseek_pdb_db.exists(),
             "afdb_sp": self.s.foldseek_afdb_sp_db.exists(),
@@ -173,12 +188,29 @@ class OpenMGDBBackend:
             "cath50": self.s.foldseek_cath50_db.exists(),
             "prostt5": self.s.foldseek_prostt5_dir.exists() or (self.s.data_dir / "structures/prostt5_weights").exists(),
         }
+        if not self.s.duckdb_path.exists():
+            return {
+                "local_core_ready": False,
+                "db_version": self.db_version,
+                "built_utc": "",
+                "stats": {},
+                "structure_dbs": struct_dbs,
+                "mmseqs_ready": self.s.mmseqs_proteins_db.exists(),
+                "mmseqs_reps_ready": self.s.mmseqs_reps_db.exists(),
+                "cath_superfamilies_ready": self.s.cath50_superfamilies_path.exists(),
+            }
+        con = self._con()
+        meta = dict(con.execute("SELECT key, value FROM metadata").fetchall())
+        stats = json.loads(meta.get("stats_json", "{}"))
         return {
+            "local_core_ready": True,
             "db_version": meta.get("db_version", self.db_version),
             "built_utc": meta.get("built_utc", ""),
             "stats": stats,
             "structure_dbs": struct_dbs,
             "mmseqs_ready": self.s.mmseqs_proteins_db.exists(),
+            "mmseqs_reps_ready": self.s.mmseqs_reps_db.exists(),
+            "cath_superfamilies_ready": self.s.cath50_superfamilies_path.exists(),
         }
 
     def _resolve_protein_row(self, identifier: str, blind_mode: bool = False) -> Optional[dict[str, Any]]:
@@ -789,7 +821,7 @@ class OpenMGDBBackend:
 
         q_clean = (query or "").strip()
         resolved_from = None
-        if len(q_clean) <= 80 and RE_SAFE_ID.match(q_clean) and not (len(q_clean) >= 30 and RE_AA_CLEAN.match(q_clean.upper())):
+        if looks_like_protein_id(q_clean):
             if blind_mode and not q_clean.startswith("MGP"):
                 raise ValueError("In blind mode, protein ID queries must use internal MGP identifiers.")
             rec = self._resolve_protein_row(q_clean, blind_mode=blind_mode)
@@ -812,20 +844,21 @@ class OpenMGDBBackend:
             if not target_db.exists():
                 raise RuntimeError(f"MMseqs2 target database '{target_db.name}' is not built.")
             max_seqs_cap = max(max_hits * 4, MMSEQS_REPS_MAX_SEQS) if representatives_only else max(max_hits * 2, 100)
-            self._run_subproc(
-                [
-                    "mmseqs", "easy-search",
-                    str(q_faa), str(target_db), str(out_tsv), str(mm_tmp),
-                    "--threads", str(self.s.search_threads),
-                    "-e", str(evalue),
-                    "--min-seq-id", str(min_seq_id),
-                    "-s", str(sensitivity),
-                    "--max-seqs", str(max_seqs_cap),
-                    "--format-output", "target,fident,alnlen,qstart,qend,tstart,tend,qcov,tcov,evalue,bits",
-                    "-v", "0",
-                ],
-                timeout_s=120,
-            )
+            with self.heavy_sem:
+                self._run_subproc(
+                    [
+                        "mmseqs", "easy-search",
+                        str(q_faa), str(target_db), str(out_tsv), str(mm_tmp),
+                        "--threads", str(self.s.search_threads),
+                        "-e", str(evalue),
+                        "--min-seq-id", str(min_seq_id),
+                        "-s", str(sensitivity),
+                        "--max-seqs", str(max_seqs_cap),
+                        "--format-output", "target,fident,alnlen,qstart,qend,tstart,tend,qcov,tcov,evalue,bits",
+                        "-v", "0",
+                    ],
+                    timeout_s=120,
+                )
 
             raw_hits = []
             if out_tsv.exists():
@@ -953,7 +986,7 @@ class OpenMGDBBackend:
         if mode == "auto":
             if "ATOM  " in q_raw:
                 mode = "pdb_text"
-            elif len(q_raw) <= 80 and RE_SAFE_ID.match(q_raw) and not (len(q_raw) >= 30 and RE_AA_CLEAN.match(q_raw.upper())):
+            elif looks_like_protein_id(q_raw):
                 mode = "protein_id"
             else:
                 mode = "sequence"
@@ -966,10 +999,8 @@ class OpenMGDBBackend:
                 pdb_clean = sanitize_pdb_text(q_raw)
                 q_pdb = work / "query.pdb"
                 q_pdb.write_text(pdb_clean)
-                self._run_subproc(
-                    ["foldseek", "createdb", str(q_pdb), str(q_db), "--threads", str(self.s.search_threads), "-v", "0"],
-                    timeout_s=60,
-                )
+                aa = None
+                prostt5 = None
             else:
                 if mode == "protein_id":
                     if blind_mode and not q_raw.startswith("MGP"):
@@ -987,75 +1018,83 @@ class OpenMGDBBackend:
                     raise RuntimeError("ProstT5 model not available locally for sequence-to-structure search.")
                 q_faa = work / "query.faa"
                 q_faa.write_text(f">query\n{aa}\n")
-                self._run_subproc(
-                    [
-                        "foldseek", "createdb", str(q_faa), str(q_db),
-                        "--prostt5-model", str(prostt5),
-                        "--threads", str(self.s.search_threads),
-                        "-v", "0",
-                    ],
-                    timeout_s=180,
-                )
 
             all_hits = []
-            for tname, tpath in targets:
-                res_db = work / f"res_{tname}"
-                t_tmp = work / f"tmp_{tname}"
-                t_tmp.mkdir()
-                out_tsv = work / f"hits_{tname}.tsv"
-                self._run_subproc(
-                    [
-                        "foldseek", "search", str(q_db), str(tpath), str(res_db), str(t_tmp),
-                        "--threads", str(self.s.search_threads),
-                        "-e", str(evalue),
-                        "--max-seqs", str(max(max_hits * 2, FOLDSEEK_MAX_SEQS)),
-                        "-a",
-                        "-v", "0",
-                    ],
-                    timeout_s=120,
-                )
-                has_ca = (mode == "pdb_text")
-                fmt = (
-                    "target,fident,alnlen,qstart,qend,tstart,tend,qcov,tcov,evalue,bits,prob,alntmscore"
-                    if has_ca
-                    else "target,fident,alnlen,qstart,qend,tstart,tend,qcov,tcov,evalue,bits"
-                )
-                self._run_subproc(
-                    [
-                        "foldseek", "convertalis", str(q_db), str(tpath), str(res_db), str(out_tsv),
-                        "--format-output", fmt,
-                        "--threads", str(self.s.search_threads),
-                        "-v", "0",
-                    ],
-                    timeout_s=60,
-                )
-                min_cols = 13 if has_ca else 11
-                if out_tsv.exists():
-                    with out_tsv.open() as f:
-                        for line in f:
-                            parts = line.rstrip("\n").split("\t")
-                            if len(parts) < min_cols:
-                                continue
-                            tid = sanitize_text(parts[0], 100)
-                            hit_rec: dict[str, Any] = {
-                                "target_db": tname,
-                                "target_id": tid,
-                                "fident": round(float(parts[1]), 4),
-                                "alnlen": int(parts[2]),
-                                "qstart": int(parts[3]),
-                                "qend": int(parts[4]),
-                                "tstart": int(parts[5]),
-                                "tend": int(parts[6]),
-                                "qcov": round(float(parts[7]), 4),
-                                "tcov": round(float(parts[8]), 4),
-                                "evalue": float(parts[9]),
-                                "bits": float(parts[10]),
-                                "prob": round(float(parts[11]), 4) if has_ca else None,
-                                "alntmscore": round(float(parts[12]), 4) if has_ca else None,
-                            }
-                            if tname == "cath50":
-                                hit_rec["cath_superfamily"] = self._get_cath_map().get(tid)
-                            all_hits.append(hit_rec)
+            with self.heavy_sem:
+                if mode == "pdb_text":
+                    self._run_subproc(
+                        ["foldseek", "createdb", str(q_pdb), str(q_db), "--threads", str(self.s.search_threads), "-v", "0"],
+                        timeout_s=60,
+                    )
+                else:
+                    self._run_subproc(
+                        [
+                            "foldseek", "createdb", str(q_faa), str(q_db),
+                            "--prostt5-model", str(prostt5),
+                            "--threads", str(self.s.search_threads),
+                            "-v", "0",
+                        ],
+                        timeout_s=180,
+                    )
+
+                for tname, tpath in targets:
+                    res_db = work / f"res_{tname}"
+                    t_tmp = work / f"tmp_{tname}"
+                    t_tmp.mkdir()
+                    out_tsv = work / f"hits_{tname}.tsv"
+                    self._run_subproc(
+                        [
+                            "foldseek", "search", str(q_db), str(tpath), str(res_db), str(t_tmp),
+                            "--threads", str(self.s.search_threads),
+                            "-e", str(evalue),
+                            "--max-seqs", str(max(max_hits * 2, FOLDSEEK_MAX_SEQS)),
+                            "-a",
+                            "-v", "0",
+                        ],
+                        timeout_s=120,
+                    )
+                    has_ca = (mode == "pdb_text")
+                    fmt = (
+                        "target,fident,alnlen,qstart,qend,tstart,tend,qcov,tcov,evalue,bits,prob,alntmscore"
+                        if has_ca
+                        else "target,fident,alnlen,qstart,qend,tstart,tend,qcov,tcov,evalue,bits"
+                    )
+                    self._run_subproc(
+                        [
+                            "foldseek", "convertalis", str(q_db), str(tpath), str(res_db), str(out_tsv),
+                            "--format-output", fmt,
+                            "--threads", str(self.s.search_threads),
+                            "-v", "0",
+                        ],
+                        timeout_s=60,
+                    )
+                    min_cols = 13 if has_ca else 11
+                    if out_tsv.exists():
+                        with out_tsv.open() as f:
+                            for line in f:
+                                parts = line.rstrip("\n").split("\t")
+                                if len(parts) < min_cols:
+                                    continue
+                                tid = sanitize_text(parts[0], 100)
+                                hit_rec: dict[str, Any] = {
+                                    "target_db": tname,
+                                    "target_id": tid,
+                                    "fident": round(float(parts[1]), 4),
+                                    "alnlen": int(parts[2]),
+                                    "qstart": int(parts[3]),
+                                    "qend": int(parts[4]),
+                                    "tstart": int(parts[5]),
+                                    "tend": int(parts[6]),
+                                    "qcov": round(float(parts[7]), 4),
+                                    "tcov": round(float(parts[8]), 4),
+                                    "evalue": float(parts[9]),
+                                    "bits": float(parts[10]),
+                                    "prob": round(float(parts[11]), 4) if has_ca else None,
+                                    "alntmscore": round(float(parts[12]), 4) if has_ca else None,
+                                }
+                                if tname == "cath50":
+                                    hit_rec["cath_superfamily"] = self._get_cath_map().get(tid)
+                                all_hits.append(hit_rec)
 
             # Sort each DB internally by (-bits, evalue), then interleave across DBs when multiple DBs
             # are queried so domain-level DBs (e.g. cath50) are never starved by full-length DBs (e.g. afdb_sp).

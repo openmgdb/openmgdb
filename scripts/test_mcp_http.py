@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import uuid
 
@@ -15,8 +16,21 @@ from mcp.client.streamable_http import streamable_http_client
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
 
 
+def _auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    hdrs: dict[str, str] = {}
+    api_key = os.environ.get("OPENMGDB_API_KEY") or os.environ.get("OPEN_MGDB_API_KEY")
+    admin_tok = os.environ.get("OPENMGDB_ADMIN_TOKEN") or os.environ.get("OPEN_MGDB_ADMIN_TOKEN")
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
+    if admin_tok:
+        hdrs["X-Admin-Token"] = admin_tok
+    if extra:
+        hdrs.update(extra)
+    return hdrs
+
+
 async def run_mcp_session(headers: dict[str, str], coro):
-    async with httpx.AsyncClient(headers=headers, timeout=180.0) as http_client:
+    async with httpx.AsyncClient(headers=_auth_headers(headers), timeout=180.0) as http_client:
         async with streamable_http_client(f"{BASE}/mcp", http_client=http_client) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -24,9 +38,10 @@ async def run_mcp_session(headers: dict[str, str], coro):
 
 
 def parse_tool_result(res) -> dict:
-    # FastMCP / MCPServer v2 returns structuredContent or JSON text content
-    if getattr(res, "structuredContent", None):
-        return res.structuredContent
+    # FastMCP / MCPServer v2 returns structured_content (or legacy structuredContent) or JSON text content
+    sc = getattr(res, "structured_content", None) or getattr(res, "structuredContent", None)
+    if sc:
+        return sc
     for c in res.content:
         if getattr(c, "text", None):
             return json.loads(c.text)
@@ -46,7 +61,7 @@ async def main():
         tools = await session.list_tools()
         names = sorted(t.name for t in tools.tools)
         print("[2] MCP tools:", names)
-        assert len(names) == 8, f"Expected 8 tools, got {names}"
+        assert len(names) == 23, f"Expected 23 tools, got {len(names)}: {names}"
 
         # Explore dark-matter clusters under purifying selection
         dm = parse_tool_result(await session.call_tool("explore_clusters", {
@@ -103,7 +118,7 @@ async def main():
         st1 = parse_tool_result(await session.call_tool("search_structure", {
             "query": pid, "target_db": "all", "max_hits": 5
         }))
-        assert "searched_dbs" in st1 and len(st1["searched_dbs"]) == 3
+        assert "searched_dbs" in st1 and len(st1["searched_dbs"]) == 4
         st2 = parse_tool_result(await session.call_tool("search_structure", {
             "query": pid, "target_db": "all", "max_hits": 5
         }))
@@ -154,7 +169,7 @@ async def main():
     )
 
     # Verify REST telemetry & JSONL export
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(headers=_auth_headers(), timeout=30.0) as client:
         s = (await client.get(f"{BASE}/runs/{run1}")).json()
         print(f"[12] /runs/{run1} telemetry OK: billed_calls={s['budget']['calls_used']}, cache_hits={s['totals']['cache_hits']}, billed_compute_ms={s['budget']['compute_ms_used']}")
         jl = (await client.get(f"{BASE}/runs/{run1}/export.jsonl")).text.strip().splitlines()

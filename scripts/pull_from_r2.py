@@ -70,7 +70,8 @@ def main():
         default=DEFAULT_BASE_URL,
         help=f"Public R2 base URL (default: {DEFAULT_BASE_URL})",
     )
-    p.add_argument("--dest", default=str(Path.home() / "src/openmgdb"), help="Destination openmgdb directory")
+    default_dest = os.environ.get("OPENMGDB_ROOT") or os.environ.get("OPEN_MGDB_ROOT") or "."
+    p.add_argument("--dest", default=default_dest, help="Destination openmgdb directory (default: OPENMGDB_ROOT or current directory)")
     p.add_argument("--version", default=None, help="Specific db_version (defaults to LATEST.json)")
     p.add_argument("--workers", type=int, default=4, help="Parallel download workers (default: 4)")
     p.add_argument("--skip-verify", action="store_true", help="Skip SHA256 verification (size check only)")

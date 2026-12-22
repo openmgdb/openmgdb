@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="${OPENMGDB_ROOT:-${OPEN_MGDB_ROOT:-$SCRIPT_DIR}}"
 export PATH="$ROOT/bin:$ROOT/.nix-tools/bin:$PATH"
 BUCKET="${1:-openmgdb}"
+ENV_FILE="${OPENMGDB_R2_ENV:-$ROOT/.env}"
 
 set -a
-source "$ROOT/.env"
+source "$ENV_FILE"
 set +a
 
 export RCLONE_CONFIG_R2_TYPE=s3

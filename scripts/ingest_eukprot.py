@@ -24,7 +24,11 @@ from typing import List, Tuple
 
 import duckdb
 
-ROOT = Path.home() / "src/openmgdb"
+ROOT = Path(
+    os.environ.get("OPENMGDB_ROOT")
+    or os.environ.get("OPEN_MGDB_ROOT")
+    or Path(__file__).resolve().parent.parent
+).resolve()
 DATA = ROOT / "data"
 DB_DIR = ROOT / "db"
 MMSEQS_DIR = DB_DIR / "mmseqs"
@@ -456,7 +460,12 @@ def main():
     if free_gb > 35.0:
         idx_tmp = ROOT / "tmp/mm_idx"
         idx_tmp.mkdir(parents=True, exist_ok=True)
-        run_cmd(["mmseqs", "createindex", str(pdb), str(idx_tmp), "--threads", str(THREADS), "-v", "2"], "mmseqs createindex")
+        run_cmd(["mmseqs", "createindex", str(pdb), str(idx_tmp), "--threads", str(THREADS), "-v", "2"], "mmseqs createindex proteins_db")
+        if repdb.exists():
+            reps_tmp = ROOT / "tmp/mm_reps_idx"
+            reps_tmp.mkdir(parents=True, exist_ok=True)
+            run_cmd(["mmseqs", "createindex", str(repdb), str(reps_tmp), "--threads", str(THREADS), "-s", "5.7", "-v", "2"], "mmseqs createindex reps_db")
+            shutil.rmtree(reps_tmp, ignore_errors=True)
         shutil.rmtree(idx_tmp, ignore_errors=True)
 
     print(f"[DONE] EukProt v3 TCS ingestion complete in {(time.time()-t_start)/60:.1f} min!", flush=True)

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end verification of openmgdb v0.3: 23 tools, EukProt v3, CATH50, MGnify30 HMMER, UniRef100 BLAST, Logan S3 6-frame, Ensembl, Tier-2 zero-cache purity."""
+"""End-to-end verification of openmgdb: 23 tools, EukProt v3, CATH50, MGnify30 HMMER, NCBI QBLAST, Logan S3 6-frame, Ensembl, Tier-2 zero-cache purity."""
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import uuid
 
@@ -14,8 +15,21 @@ from mcp.client.streamable_http import streamable_http_client
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8765"
 
 
+def _auth_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    hdrs: dict[str, str] = {}
+    api_key = os.environ.get("OPENMGDB_API_KEY") or os.environ.get("OPEN_MGDB_API_KEY")
+    admin_tok = os.environ.get("OPENMGDB_ADMIN_TOKEN") or os.environ.get("OPEN_MGDB_ADMIN_TOKEN")
+    if api_key:
+        hdrs["Authorization"] = f"Bearer {api_key}"
+    if admin_tok:
+        hdrs["X-Admin-Token"] = admin_tok
+    if extra:
+        hdrs.update(extra)
+    return hdrs
+
+
 async def run_session(headers: dict[str, str], coro):
-    async with httpx.AsyncClient(headers=headers, timeout=180.0) as http_client:
+    async with httpx.AsyncClient(headers=_auth_headers(headers), timeout=180.0) as http_client:
         async with streamable_http_client(f"{BASE}/mcp", http_client=http_client) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
@@ -23,8 +37,9 @@ async def run_session(headers: dict[str, str], coro):
 
 
 def parse_res(res) -> dict:
-    if getattr(res, "structuredContent", None):
-        return res.structuredContent
+    sc = getattr(res, "structured_content", None) or getattr(res, "structuredContent", None)
+    if sc:
+        return sc
     for c in res.content:
         if getattr(c, "text", None):
             return json.loads(c.text)
@@ -87,7 +102,7 @@ async def main():
         assert hm["returned"] >= 1 and hm["hits"][0]["accession"]
         print(f"[7] Tier-1 EBI HMMER MGnify30-C2 (128.7M clusters) OK: total_hits={hm['total_hits']}, db_nseqs={hm['db_nseqs']}, top={hm['hits'][0]['accession']} ({hm['hits'][0]['pfam_architecture']})")
 
-        # Tier 1: EBI NCBI-BLAST over UniRef100 (~400M+ proteins!)
+        # Tier 1: EBI HMMER UniProtKB + NCBI QBLAST
         hu = parse_res(await s.call_tool("search_hmmer_global", {
             "query": actin_seq[:180], "database": "uniprot", "max_hits": 5
         }))
@@ -108,13 +123,13 @@ async def main():
     await run_session({"X-Eval-Run-Id": run_id, "X-Eval-Model": "openmgdb-test", "X-Eval-Mode": "full-coverage"}, test_all)
 
     # Cache purity check: zero Tier-2 proxy_* entries in SQLite!
-    async with httpx.AsyncClient(timeout=20.0) as c:
+    async with httpx.AsyncClient(headers=_auth_headers(), timeout=20.0) as c:
         cs = (await c.get(f"{BASE}/cache/stats")).json()
         leaked = [x["tool_name"] for x in cs["cache_by_tool"] if x["tool_name"].startswith("proxy_")]
         assert not leaked, f"CRITICAL Tier-2 leak into cache: {leaked}"
         print(f"[10] SQLite cache purity audit PASSED (0 Tier-2 entries; {cs['cache']['entries']} permissive cached entries)")
 
-    print("\nALL 10 OPEN-MGDB v0.3 FULL-COVERAGE TESTS PASSED!")
+    print("\nALL 10 OPENMGDB FULL-COVERAGE TESTS PASSED!")
 
 
 if __name__ == "__main__":

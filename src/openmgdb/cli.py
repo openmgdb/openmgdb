@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import json
 import sys
 import time
@@ -41,6 +43,13 @@ def cmd_create_run(args):
     db_v = OpenMGDBBackend(s).db_version
     store = TelemetryCacheStore(s.telemetry_path)
     meta = json.loads(args.metadata) if args.metadata else {}
+    ttl_s = max(0, min(31536000, int(args.ttl_seconds)))
+    expires_at = (
+        (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=ttl_s)).isoformat()
+        if ttl_s > 0
+        else ""
+    )
+    blind_salt_fp = hashlib.sha256(s.blind_salt.encode("utf-8")).hexdigest()[:16]
     row, tok = store.create_run(
         RunSpec(
             run_id=args.run_id,
@@ -52,6 +61,11 @@ def cmd_create_run(args):
             blind_mode=args.blind,
             locked=args.locked,
             db_version=db_v,
+            strict_eval_only=bool(s.strict_eval_only),
+            custom_blind_salt=bool(s.blind_salt and s.blind_salt != "open-mgdb-blind-v1"),
+            admin_token_configured=bool(s.admin_token),
+            blind_salt_fp=blind_salt_fp,
+            expires_at=expires_at,
         ),
         metadata=meta,
         issue_token=args.issue_token,
@@ -63,12 +77,26 @@ def cmd_create_run(args):
     print(json.dumps(out, indent=2))
 
 
+def cmd_clear_cache(args):
+    s = load_settings()
+    store = TelemetryCacheStore(s.telemetry_path)
+    deleted = store.clear_cache(tool_name=args.tool)
+    print(json.dumps({"cleared_entries": deleted, "tool": args.tool}))
+
+
 def cmd_smoke_test(args):
     s = load_settings()
     _, backend, store = create_server(s)
     print("=== 1. DB INFO ===")
     info = backend.get_db_info()
     print(json.dumps(info, indent=2))
+    if not info.get("local_core_ready"):
+        print(
+            f"\nLocal Core snapshot not found under {s.root}. "
+            "Pull it with `scripts/pull_from_r2.py --dest .` or set OPENMGDB_ROOT.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
     print("\n=== 2. EXPLORE DARK-MATTER CLUSTERS (unannotated, size>=5, dN/dS<=0.4) ===")
     t0 = time.perf_counter()
@@ -140,8 +168,13 @@ def main():
     pcr.add_argument("--eval-mode", default="local-only", choices=["local-only", "permissive-only", "full-coverage"])
     pcr.add_argument("--locked", action="store_true")
     pcr.add_argument("--issue-token", action="store_true")
+    pcr.add_argument("--ttl-seconds", type=int, default=0)
     pcr.add_argument("--metadata", default="{}")
     pcr.set_defaults(func=cmd_create_run)
+
+    pcc = sub.add_parser("clear-cache", help="Clear cached tool responses from telemetry.sqlite")
+    pcc.add_argument("--tool", default=None, help="Optional single tool name to clear")
+    pcc.set_defaults(func=cmd_clear_cache)
 
     psm = sub.add_parser("smoke-test", help="Run end-to-end backend smoke tests")
     psm.set_defaults(func=cmd_smoke_test)

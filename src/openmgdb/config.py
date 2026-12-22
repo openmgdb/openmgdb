@@ -28,6 +28,10 @@ class Settings:
     api_key: str | None
     admin_token: str | None
     strict_eval_only: bool = False
+    allowed_hosts: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = ()
+    max_concurrent_heavy: int = 2
+    tier1_cache_ttl_s: int = 604800
 
 
 def env(name: str, default: str | None = None) -> str | None:
@@ -35,7 +39,17 @@ def env(name: str, default: str | None = None) -> str | None:
     return os.environ.get(f"OPENMGDB_{name}", os.environ.get(f"OPEN_MGDB_{name}", default))
 
 
+def _parse_csv_env(name: str) -> tuple[str, ...]:
+    raw = env(name) or ""
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 def _default_root() -> Path:
+    cwd = Path.cwd()
+    if (cwd / "db/open_mgdb.duckdb").exists() or (
+        (cwd / "pyproject.toml").exists() and (cwd / "src/openmgdb").exists()
+    ):
+        return cwd
     new, legacy = Path.home() / "src/openmgdb", Path.home() / "src/open-mgdb"
     return legacy if legacy.exists() and not new.exists() else new
 
@@ -46,6 +60,8 @@ def load_settings() -> Settings:
     data_dir = root / "data"
     tmp_dir = root / "tmp/runtime"
     tmp_dir.mkdir(parents=True, exist_ok=True)
+    max_heavy = max(1, min(16, int(env("MAX_CONCURRENT_HEAVY", "2") or "2")))
+    tier1_ttl = max(0, int(env("TIER1_CACHE_TTL_S", "604800") or "604800"))
     return Settings(
         root=root,
         db_dir=db_dir,
@@ -63,9 +79,13 @@ def load_settings() -> Settings:
         foldseek_cath50_db=data_dir / "structures/cath50",
         foldseek_prostt5_dir=data_dir / "structures/prostt5",
         cath50_superfamilies_path=data_dir / "cath/cath50_superfamilies.tsv.gz",
-        search_threads=int(env("SEARCH_THREADS", "16")),
-        blind_salt=env("BLIND_SALT", "open-mgdb-blind-v1"),
+        search_threads=max(1, int(env("SEARCH_THREADS", "16") or "16")),
+        blind_salt=env("BLIND_SALT", "open-mgdb-blind-v1") or "open-mgdb-blind-v1",
         api_key=env("API_KEY") or None,
         admin_token=env("ADMIN_TOKEN") or None,
         strict_eval_only=((env("STRICT_EVAL_ONLY", "") or "").strip().lower() in ("1", "true", "yes")),
+        allowed_hosts=_parse_csv_env("ALLOWED_HOSTS"),
+        allowed_origins=_parse_csv_env("ALLOWED_ORIGINS"),
+        max_concurrent_heavy=max_heavy,
+        tier1_cache_ttl_s=tier1_ttl,
     )
