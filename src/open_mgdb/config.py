@@ -24,6 +24,8 @@ class Settings:
     search_threads: int
     blind_salt: str
     api_key: str | None
+    admin_token: str | None
+    strict_eval_only: bool = False
 
 
 def load_settings() -> Settings:
@@ -50,4 +52,6 @@ def load_settings() -> Settings:
         search_threads=int(os.environ.get("OPEN_MGDB_SEARCH_THREADS", "16")),
         blind_salt=os.environ.get("OPEN_MGDB_BLIND_SALT", "open-mgdb-blind-v1"),
         api_key=os.environ.get("OPEN_MGDB_API_KEY") or None,
+        admin_token=os.environ.get("OPEN_MGDB_ADMIN_TOKEN") or None,
+        strict_eval_only=(os.environ.get("OPEN_MGDB_STRICT_EVAL_ONLY", "").strip().lower() in ("1", "true", "yes")),
     )

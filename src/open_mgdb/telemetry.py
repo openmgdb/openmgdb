@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import hmac
 import json
+import secrets
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -10,14 +12,20 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+CACHE_SCHEMA_VERSION = 2
+
+
 @dataclass
 class RunSpec:
     run_id: str
     model: str = "unknown"
     eval_name: str = "ad-hoc"
+    eval_mode: str = "full-coverage"
     budget_max_calls: int = 0          # 0 = unlimited
     budget_max_compute_ms: int = 0     # 0 = unlimited
     blind_mode: bool = False
+    locked: bool = False
+    db_version: str = ""
 
 
 class BudgetExceededError(Exception):
@@ -27,12 +35,29 @@ class BudgetExceededError(Exception):
         self.details = details
 
 
+class RunAlreadyLockedError(Exception):
+    pass
+
+
 def canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def verify_token(raw_token: str, stored_hash: str) -> bool:
+    if not stored_hash:
+        return True
+    if not raw_token:
+        return False
+    return hmac.compare_digest(hash_token(raw_token), stored_hash)
+
+
 def make_cache_key(db_version: str, tool_name: str, args: dict[str, Any], blind_mode: bool) -> str:
     payload = canonical_json({
+        "s": CACHE_SCHEMA_VERSION,
         "v": db_version,
         "t": tool_name,
         "a": args,
@@ -42,7 +67,7 @@ def make_cache_key(db_version: str, tool_name: str, args: dict[str, Any], blind_
 
 
 class TelemetryCacheStore:
-    """Thread-safe SQLite WAL store for deterministic tool caching, call telemetry, and hard budgets."""
+    """Thread-safe SQLite WAL store for deterministic tool caching, call telemetry, and atomic hard budgets."""
 
     def __init__(self, sqlite_path: Path):
         self.path = sqlite_path
@@ -51,152 +76,469 @@ class TelemetryCacheStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        con = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False)
+        con = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False, isolation_level=None)
         con.row_factory = sqlite3.Row
         con.execute("PRAGMA journal_mode=WAL;")
         con.execute("PRAGMA synchronous=NORMAL;")
         con.execute("PRAGMA busy_timeout=30000;")
         return con
 
+    def _ensure_column(self, con: sqlite3.Connection, table: str, col: str, ddl: str) -> None:
+        existing = {r["name"] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+        if col not in existing:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as con:
-            con.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS eval_runs (
-                    run_id TEXT PRIMARY KEY,
-                    model TEXT NOT NULL,
-                    eval_name TEXT NOT NULL,
-                    budget_max_calls INTEGER NOT NULL DEFAULT 0,
-                    budget_max_compute_ms INTEGER NOT NULL DEFAULT 0,
-                    blind_mode INTEGER NOT NULL DEFAULT 0,
-                    created_at_utc TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL DEFAULT '{}'
-                );
+        with self._lock:
+            con = self._connect()
+            try:
+                con.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS eval_runs (
+                        run_id TEXT PRIMARY KEY,
+                        model TEXT NOT NULL,
+                        eval_name TEXT NOT NULL,
+                        eval_mode TEXT NOT NULL DEFAULT 'full-coverage',
+                        budget_max_calls INTEGER NOT NULL DEFAULT 0,
+                        budget_max_compute_ms INTEGER NOT NULL DEFAULT 0,
+                        blind_mode INTEGER NOT NULL DEFAULT 0,
+                        locked INTEGER NOT NULL DEFAULT 0,
+                        run_token_hash TEXT NOT NULL DEFAULT '',
+                        db_version TEXT NOT NULL DEFAULT '',
+                        created_at_utc TEXT NOT NULL,
+                        metadata_json TEXT NOT NULL DEFAULT '{}'
+                    );
 
-                CREATE TABLE IF NOT EXISTS cache (
-                    cache_key TEXT PRIMARY KEY,
-                    db_version TEXT NOT NULL,
-                    tool_name TEXT NOT NULL,
-                    args_json TEXT NOT NULL,
-                    response_json TEXT NOT NULL,
-                    original_backend_ms REAL NOT NULL,
-                    created_at_utc TEXT NOT NULL,
-                    hit_count INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE INDEX IF NOT EXISTS idx_cache_tool ON cache(tool_name);
+                    CREATE TABLE IF NOT EXISTS cache (
+                        cache_key TEXT PRIMARY KEY,
+                        db_version TEXT NOT NULL,
+                        tool_name TEXT NOT NULL,
+                        args_json TEXT NOT NULL,
+                        response_json TEXT NOT NULL,
+                        original_backend_ms REAL NOT NULL,
+                        created_at_utc TEXT NOT NULL,
+                        hit_count INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_cache_tool ON cache(tool_name);
 
-                CREATE TABLE IF NOT EXISTS tool_calls (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    timestamp_utc TEXT NOT NULL,
-                    tool_name TEXT NOT NULL,
-                    args_hash TEXT NOT NULL,
-                    args_json TEXT NOT NULL,
-                    cache_hit INTEGER NOT NULL,
-                    backend_ms REAL NOT NULL,
-                    served_ms REAL NOT NULL,
-                    billed_compute_ms REAL NOT NULL,
-                    result_bytes INTEGER NOT NULL,
-                    result_count INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    error_code TEXT,
-                    calls_used INTEGER NOT NULL,
-                    compute_ms_used REAL NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_calls_run ON tool_calls(run_id);
-                CREATE INDEX IF NOT EXISTS idx_calls_tool ON tool_calls(tool_name);
-                """
-            )
+                    CREATE TABLE IF NOT EXISTS tool_calls (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        timestamp_utc TEXT NOT NULL,
+                        tool_name TEXT NOT NULL,
+                        args_hash TEXT NOT NULL,
+                        cache_key TEXT NOT NULL DEFAULT '',
+                        args_json TEXT NOT NULL,
+                        cache_hit INTEGER NOT NULL,
+                        backend_ms REAL NOT NULL,
+                        served_ms REAL NOT NULL,
+                        billed_compute_ms REAL NOT NULL,
+                        result_bytes INTEGER NOT NULL,
+                        result_count INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        error_code TEXT,
+                        calls_used INTEGER NOT NULL,
+                        compute_ms_used REAL NOT NULL,
+                        db_version TEXT NOT NULL DEFAULT '',
+                        eval_mode TEXT NOT NULL DEFAULT '',
+                        blind_mode INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_calls_run ON tool_calls(run_id);
+                    CREATE INDEX IF NOT EXISTS idx_calls_tool ON tool_calls(tool_name);
+                    """
+                )
+                # Idempotent migrations for pre-existing databases
+                self._ensure_column(con, "eval_runs", "eval_mode", "TEXT NOT NULL DEFAULT 'full-coverage'")
+                self._ensure_column(con, "eval_runs", "locked", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(con, "eval_runs", "run_token_hash", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(con, "eval_runs", "db_version", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(con, "tool_calls", "cache_key", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(con, "tool_calls", "db_version", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(con, "tool_calls", "eval_mode", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(con, "tool_calls", "blind_mode", "INTEGER NOT NULL DEFAULT 0")
+                # Release any pending slots left behind by an unclean process crash
+                con.execute("UPDATE tool_calls SET status = 'aborted', error_code = 'SERVER_RESTART' WHERE status = 'pending'")
+            finally:
+                con.close()
 
-    def ensure_run(self, spec: RunSpec, metadata: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            con = self._connect()
+            try:
+                row = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
+                return dict(row) if row is not None else None
+            finally:
+                con.close()
+
+    def create_run(
+        self,
+        spec: RunSpec,
+        metadata: Optional[dict[str, Any]] = None,
+        issue_token: bool = False,
+    ) -> tuple[dict[str, Any], Optional[str]]:
+        """Register a run explicitly. Refuses to overwrite an existing locked run."""
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self._lock, self._connect() as con:
-            row = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (spec.run_id,)).fetchone()
-            if row is None:
+        raw_token = secrets.token_urlsafe(24) if issue_token else None
+        tok_hash = hash_token(raw_token) if raw_token else ""
+        with self._lock:
+            con = self._connect()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                existing = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (spec.run_id,)).fetchone()
+                if existing is not None:
+                    con.execute("ROLLBACK")
+                    if int(existing["locked"] or 0):
+                        raise RunAlreadyLockedError(f"Run '{spec.run_id}' already exists and is locked.")
+                    return dict(existing), None
                 con.execute(
                     """
                     INSERT INTO eval_runs
-                    (run_id, model, eval_name, budget_max_calls, budget_max_compute_ms, blind_mode, created_at_utc, metadata_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (run_id, model, eval_name, eval_mode, budget_max_calls, budget_max_compute_ms,
+                     blind_mode, locked, run_token_hash, db_version, created_at_utc, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         spec.run_id,
                         spec.model,
                         spec.eval_name,
+                        spec.eval_mode,
                         int(spec.budget_max_calls),
                         int(spec.budget_max_compute_ms),
                         1 if spec.blind_mode else 0,
+                        1 if spec.locked else 0,
+                        tok_hash,
+                        spec.db_version,
                         now,
-                        json.dumps(metadata or {}),
+                        json.dumps(metadata or {}, sort_keys=True),
                     ),
                 )
                 row = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (spec.run_id,)).fetchone()
-            return dict(row)
+                con.execute("COMMIT")
+                return dict(row), raw_token
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                con.close()
+
+    def ensure_run(self, spec: RunSpec, metadata: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Return existing run (preserving locked policy) or create an unlocked ad-hoc run."""
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self._lock:
+            con = self._connect()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (spec.run_id,)).fetchone()
+                if row is None:
+                    con.execute(
+                        """
+                        INSERT INTO eval_runs
+                        (run_id, model, eval_name, eval_mode, budget_max_calls, budget_max_compute_ms,
+                         blind_mode, locked, run_token_hash, db_version, created_at_utc, metadata_json)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)
+                        """,
+                        (
+                            spec.run_id,
+                            spec.model,
+                            spec.eval_name,
+                            spec.eval_mode,
+                            int(spec.budget_max_calls),
+                            int(spec.budget_max_compute_ms),
+                            1 if spec.blind_mode else 0,
+                            1 if spec.locked else 0,
+                            spec.db_version,
+                            now,
+                            json.dumps(metadata or {}, sort_keys=True),
+                        ),
+                    )
+                    row = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (spec.run_id,)).fetchone()
+                con.execute("COMMIT")
+                return dict(row)
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                con.close()
 
     def get_run_usage(self, run_id: str) -> tuple[int, float]:
-        with self._lock, self._connect() as con:
-            row = con.execute(
-                """
-                SELECT
-                    COUNT(*) AS calls_used,
-                    COALESCE(SUM(billed_compute_ms), 0.0) AS compute_ms_used
-                FROM tool_calls
-                WHERE run_id = ? AND status = 'ok' AND tool_name != 'get_run_budget'
-                """,
-                (run_id,),
-            ).fetchone()
-            return int(row["calls_used"]), float(row["compute_ms_used"])
+        with self._lock:
+            con = self._connect()
+            try:
+                row = con.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS calls_used,
+                        COALESCE(SUM(billed_compute_ms), 0.0) AS compute_ms_used
+                    FROM tool_calls
+                    WHERE run_id = ? AND status IN ('ok', 'pending') AND tool_name != 'get_run_budget'
+                    """,
+                    (run_id,),
+                ).fetchone()
+                return int(row["calls_used"]), float(row["compute_ms_used"])
+            finally:
+                con.close()
 
-    def check_budget(self, run_row: dict[str, Any]) -> dict[str, Any]:
+    def reserve_call(
+        self,
+        *,
+        run_row: dict[str, Any],
+        tool_name: str,
+        cache_key: str,
+        args: dict[str, Any],
+        db_version: str,
+        eval_mode: str,
+        blind_mode: bool,
+        billable: bool,
+    ) -> int:
+        """Atomically verify budgets and reserve a call slot inside a single BEGIN IMMEDIATE transaction."""
         run_id = run_row["run_id"]
-        max_calls = int(run_row["budget_max_calls"])
-        max_compute = float(run_row["budget_max_compute_ms"])
-        calls_used, compute_used = self.get_run_usage(run_id)
+        model = run_row["model"]
+        max_calls = int(run_row["budget_max_calls"] or 0)
+        max_compute = float(run_row["budget_max_compute_ms"] or 0)
+        locked = bool(run_row.get("locked"))
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        args_str = canonical_json(args)
+        args_hash = cache_key[:16]
 
-        if max_calls > 0 and calls_used >= max_calls:
-            raise BudgetExceededError(
-                f"Call budget exhausted for run '{run_id}' ({calls_used}/{max_calls} calls used).",
-                {
-                    "error_code": "BUDGET_EXHAUSTED_CALLS",
-                    "run_id": run_id,
-                    "calls_used": calls_used,
-                    "budget_max_calls": max_calls,
-                    "compute_ms_used": round(compute_used, 2),
-                    "budget_max_compute_ms": max_compute,
-                },
-            )
-        if max_compute > 0 and compute_used >= max_compute:
-            raise BudgetExceededError(
-                f"Compute budget exhausted for run '{run_id}' ({compute_used:.1f}/{max_compute:.1f} ms used).",
-                {
-                    "error_code": "BUDGET_EXHAUSTED_COMPUTE",
-                    "run_id": run_id,
-                    "calls_used": calls_used,
-                    "budget_max_calls": max_calls,
-                    "compute_ms_used": round(compute_used, 2),
-                    "budget_max_compute_ms": max_compute,
-                },
-            )
-        return {
-            "calls_used": calls_used,
-            "calls_remaining": (max_calls - calls_used) if max_calls > 0 else None,
-            "compute_ms_used": round(compute_used, 2),
-            "compute_ms_remaining": round(max(0.0, max_compute - compute_used), 2) if max_compute > 0 else None,
-            "budget_max_calls": max_calls,
-            "budget_max_compute_ms": max_compute,
-        }
+        with self._lock:
+            con = self._connect()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute(
+                    """
+                    SELECT
+                        SUM(CASE WHEN status IN ('ok', 'pending') AND tool_name != 'get_run_budget' THEN 1 ELSE 0 END) AS calls_used,
+                        COALESCE(SUM(CASE WHEN status IN ('ok', 'pending') AND tool_name != 'get_run_budget' THEN billed_compute_ms ELSE 0.0 END), 0.0) AS compute_used,
+                        SUM(CASE WHEN status IN ('error', 'blocked') THEN 1 ELSE 0 END) AS err_count
+                    FROM tool_calls
+                    WHERE run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchone()
+                calls_used = int(row["calls_used"] or 0)
+                compute_used = float(row["compute_used"] or 0.0)
+                err_count = int(row["err_count"] or 0)
+
+                if billable:
+                    if locked and max_calls > 0 and err_count >= max_calls * 2:
+                        details = {
+                            "error_code": "BUDGET_EXHAUSTED_ERRORS",
+                            "run_id": run_id,
+                            "errors": err_count,
+                            "max_errors": max_calls * 2,
+                        }
+                        con.execute(
+                            """
+                            INSERT INTO tool_calls
+                            (run_id, model, timestamp_utc, tool_name, args_hash, cache_key, args_json, cache_hit,
+                             backend_ms, served_ms, billed_compute_ms, result_bytes, result_count,
+                             status, error_code, calls_used, compute_ms_used, db_version, eval_mode, blind_mode)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.0, 0.0, 0.0, 0, 0, 'budget_exceeded', 'BUDGET_EXHAUSTED_ERRORS', ?, ?, ?, ?, ?)
+                            """,
+                            (run_id, model, now, tool_name, args_hash, cache_key, args_str, calls_used, round(compute_used, 3), db_version, eval_mode, 1 if blind_mode else 0),
+                        )
+                        con.execute("COMMIT")
+                        raise BudgetExceededError(f"Error cap exhausted for run '{run_id}' ({err_count}/{max_calls * 2}).", details)
+
+                    if max_calls > 0 and calls_used >= max_calls:
+                        details = {
+                            "error_code": "BUDGET_EXHAUSTED_CALLS",
+                            "run_id": run_id,
+                            "calls_used": calls_used,
+                            "budget_max_calls": max_calls,
+                            "compute_ms_used": round(compute_used, 2),
+                            "budget_max_compute_ms": max_compute,
+                        }
+                        con.execute(
+                            """
+                            INSERT INTO tool_calls
+                            (run_id, model, timestamp_utc, tool_name, args_hash, cache_key, args_json, cache_hit,
+                             backend_ms, served_ms, billed_compute_ms, result_bytes, result_count,
+                             status, error_code, calls_used, compute_ms_used, db_version, eval_mode, blind_mode)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.0, 0.0, 0.0, 0, 0, 'budget_exceeded', 'BUDGET_EXHAUSTED_CALLS', ?, ?, ?, ?, ?)
+                            """,
+                            (run_id, model, now, tool_name, args_hash, cache_key, args_str, calls_used, round(compute_used, 3), db_version, eval_mode, 1 if blind_mode else 0),
+                        )
+                        con.execute("COMMIT")
+                        raise BudgetExceededError(f"Call budget exhausted for run '{run_id}' ({calls_used}/{max_calls} calls used).", details)
+
+                    if max_compute > 0 and compute_used >= max_compute:
+                        details = {
+                            "error_code": "BUDGET_EXHAUSTED_COMPUTE",
+                            "run_id": run_id,
+                            "calls_used": calls_used,
+                            "budget_max_calls": max_calls,
+                            "compute_ms_used": round(compute_used, 2),
+                            "budget_max_compute_ms": max_compute,
+                        }
+                        con.execute(
+                            """
+                            INSERT INTO tool_calls
+                            (run_id, model, timestamp_utc, tool_name, args_hash, cache_key, args_json, cache_hit,
+                             backend_ms, served_ms, billed_compute_ms, result_bytes, result_count,
+                             status, error_code, calls_used, compute_ms_used, db_version, eval_mode, blind_mode)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.0, 0.0, 0.0, 0, 0, 'budget_exceeded', 'BUDGET_EXHAUSTED_COMPUTE', ?, ?, ?, ?, ?)
+                            """,
+                            (run_id, model, now, tool_name, args_hash, cache_key, args_str, calls_used, round(compute_used, 3), db_version, eval_mode, 1 if blind_mode else 0),
+                        )
+                        con.execute("COMMIT")
+                        raise BudgetExceededError(f"Compute budget exhausted for run '{run_id}' ({compute_used:.1f}/{max_compute:.1f} ms used).", details)
+
+                next_calls = calls_used + (1 if billable and tool_name != "get_run_budget" else 0)
+                cur = con.execute(
+                    """
+                    INSERT INTO tool_calls
+                    (run_id, model, timestamp_utc, tool_name, args_hash, cache_key, args_json, cache_hit,
+                     backend_ms, served_ms, billed_compute_ms, result_bytes, result_count,
+                     status, error_code, calls_used, compute_ms_used, db_version, eval_mode, blind_mode)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.0, 0.0, 0.0, 0, 0, 'pending', NULL, ?, ?, ?, ?, ?)
+                    """,
+                    (run_id, model, now, tool_name, args_hash, cache_key, args_str, next_calls, round(compute_used, 3), db_version, eval_mode, 1 if blind_mode else 0),
+                )
+                call_id = int(cur.lastrowid)
+                con.execute("COMMIT")
+                return call_id
+            except BudgetExceededError:
+                raise
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                con.close()
+
+    def finalize_call(
+        self,
+        call_id: int,
+        *,
+        run_id: str,
+        cache_hit: bool,
+        backend_ms: float,
+        served_ms: float,
+        billed_compute_ms: float,
+        result_bytes: int,
+        result_count: int,
+        status: str,
+        error_code: Optional[str] = None,
+    ) -> tuple[int, float]:
+        with self._lock:
+            con = self._connect()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                con.execute(
+                    """
+                    UPDATE tool_calls
+                    SET cache_hit = ?, backend_ms = ?, served_ms = ?, billed_compute_ms = ?,
+                        result_bytes = ?, result_count = ?, status = ?, error_code = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        1 if cache_hit else 0,
+                        round(backend_ms, 3),
+                        round(served_ms, 3),
+                        round(billed_compute_ms, 3),
+                        int(result_bytes),
+                        int(result_count),
+                        status,
+                        error_code,
+                        int(call_id),
+                    ),
+                )
+                row = con.execute(
+                    """
+                    SELECT COUNT(*) AS c, COALESCE(SUM(billed_compute_ms), 0.0) AS ms
+                    FROM tool_calls
+                    WHERE run_id = ? AND status IN ('ok', 'pending') AND tool_name != 'get_run_budget'
+                    """,
+                    (run_id,),
+                ).fetchone()
+                calls_used = int(row["c"])
+                compute_used = float(row["ms"])
+                con.execute(
+                    "UPDATE tool_calls SET calls_used = ?, compute_ms_used = ? WHERE id = ?",
+                    (calls_used, round(compute_used, 3), int(call_id)),
+                )
+                con.execute("COMMIT")
+                return calls_used, compute_used
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                con.close()
+
+    def log_event(
+        self,
+        *,
+        run_id: str,
+        model: str,
+        tool_name: str,
+        cache_key: str,
+        args: dict[str, Any],
+        served_ms: float,
+        result_bytes: int,
+        status: str,
+        error_code: Optional[str],
+        db_version: str,
+        eval_mode: str,
+        blind_mode: bool,
+    ) -> None:
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self._lock:
+            con = self._connect()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute(
+                    """
+                    SELECT COUNT(*) AS c, COALESCE(SUM(billed_compute_ms), 0.0) AS ms
+                    FROM tool_calls
+                    WHERE run_id = ? AND status IN ('ok', 'pending') AND tool_name != 'get_run_budget'
+                    """,
+                    (run_id,),
+                ).fetchone()
+                con.execute(
+                    """
+                    INSERT INTO tool_calls
+                    (run_id, model, timestamp_utc, tool_name, args_hash, cache_key, args_json, cache_hit,
+                     backend_ms, served_ms, billed_compute_ms, result_bytes, result_count,
+                     status, error_code, calls_used, compute_ms_used, db_version, eval_mode, blind_mode)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0.0, ?, 0.0, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id, model, now, tool_name, cache_key[:16], cache_key, canonical_json(args),
+                        round(served_ms, 3), int(result_bytes), status, error_code,
+                        int(row["c"]), round(float(row["ms"]), 3), db_version, eval_mode, 1 if blind_mode else 0,
+                    ),
+                )
+                con.execute("COMMIT")
+            finally:
+                con.close()
 
     def cache_get(self, cache_key: str) -> Optional[tuple[dict[str, Any], float]]:
-        with self._lock, self._connect() as con:
-            row = con.execute(
-                "SELECT response_json, original_backend_ms FROM cache WHERE cache_key = ?",
-                (cache_key,),
-            ).fetchone()
-            if row is None:
-                return None
-            con.execute("UPDATE cache SET hit_count = hit_count + 1 WHERE cache_key = ?", (cache_key,))
-            return json.loads(row["response_json"]), float(row["original_backend_ms"])
+        with self._lock:
+            con = self._connect()
+            try:
+                row = con.execute(
+                    "SELECT response_json, original_backend_ms FROM cache WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+                if row is None:
+                    return None
+                con.execute("UPDATE cache SET hit_count = hit_count + 1 WHERE cache_key = ?", (cache_key,))
+                return json.loads(row["response_json"]), float(row["original_backend_ms"])
+            finally:
+                con.close()
 
     def cache_put(
         self,
@@ -208,196 +550,170 @@ class TelemetryCacheStore:
         backend_ms: float,
     ) -> None:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self._lock, self._connect() as con:
-            con.execute(
-                """
-                INSERT OR REPLACE INTO cache
-                (cache_key, db_version, tool_name, args_json, response_json, original_backend_ms, created_at_utc, hit_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hit_count FROM cache WHERE cache_key = ?), 0))
-                """,
-                (
-                    cache_key,
-                    db_version,
-                    tool_name,
-                    canonical_json(args),
-                    json.dumps(response, ensure_ascii=True),
-                    float(backend_ms),
-                    now,
-                    cache_key,
-                ),
-            )
-
-    def log_call(
-        self,
-        *,
-        run_id: str,
-        model: str,
-        tool_name: str,
-        args_hash: str,
-        args: dict[str, Any],
-        cache_hit: bool,
-        backend_ms: float,
-        served_ms: float,
-        billed_compute_ms: float,
-        result_bytes: int,
-        result_count: int,
-        status: str,
-        error_code: Optional[str] = None,
-    ) -> tuple[int, float]:
-        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        with self._lock, self._connect() as con:
-            row = con.execute(
-                """
-                SELECT COUNT(*) AS c, COALESCE(SUM(billed_compute_ms), 0.0) AS ms
-                FROM tool_calls
-                WHERE run_id = ? AND status = 'ok' AND tool_name != 'get_run_budget'
-                """,
-                (run_id,),
-            ).fetchone()
-            calls_used = int(row["c"]) + (1 if status == "ok" and tool_name != "get_run_budget" else 0)
-            compute_used = float(row["ms"]) + (billed_compute_ms if status == "ok" and tool_name != "get_run_budget" else 0.0)
-            con.execute(
-                """
-                INSERT INTO tool_calls
-                (run_id, model, timestamp_utc, tool_name, args_hash, args_json, cache_hit,
-                 backend_ms, served_ms, billed_compute_ms, result_bytes, result_count,
-                 status, error_code, calls_used, compute_ms_used)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    run_id, model, now, tool_name, args_hash, canonical_json(args),
-                    1 if cache_hit else 0, round(backend_ms, 3), round(served_ms, 3),
-                    round(billed_compute_ms, 3), int(result_bytes), int(result_count),
-                    status, error_code, calls_used, round(compute_used, 3),
-                ),
-            )
-            return calls_used, compute_used
+        with self._lock:
+            con = self._connect()
+            try:
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO cache
+                    (cache_key, db_version, tool_name, args_json, response_json, original_backend_ms, created_at_utc, hit_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hit_count FROM cache WHERE cache_key = ?), 0))
+                    """,
+                    (
+                        cache_key,
+                        db_version,
+                        tool_name,
+                        canonical_json(args),
+                        json.dumps(response, ensure_ascii=True),
+                        float(backend_ms),
+                        now,
+                        cache_key,
+                    ),
+                )
+            finally:
+                con.close()
 
     def get_run_summary(self, run_id: str) -> Optional[dict[str, Any]]:
-        with self._lock, self._connect() as con:
-            run = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
-            if run is None:
-                return None
-            totals = con.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_logged_calls,
-                    SUM(CASE WHEN status='ok' AND tool_name != 'get_run_budget' THEN 1 ELSE 0 END) AS billed_calls,
-                    SUM(CASE WHEN cache_hit=1 THEN 1 ELSE 0 END) AS cache_hits,
-                    SUM(CASE WHEN status!='ok' THEN 1 ELSE 0 END) AS errors,
-                    COALESCE(SUM(backend_ms), 0.0) AS total_backend_ms,
-                    COALESCE(SUM(served_ms), 0.0) AS total_served_ms,
-                    COALESCE(SUM(CASE WHEN status='ok' AND tool_name != 'get_run_budget' THEN billed_compute_ms ELSE 0.0 END), 0.0) AS billed_compute_ms,
-                    COALESCE(SUM(result_bytes), 0) AS total_result_bytes,
-                    MIN(timestamp_utc) AS first_call_utc,
-                    MAX(timestamp_utc) AS last_call_utc
-                FROM tool_calls
-                WHERE run_id = ?
-                """,
-                (run_id,),
-            ).fetchone()
-            by_tool = [
-                dict(r)
-                for r in con.execute(
+        with self._lock:
+            con = self._connect()
+            try:
+                run = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
+                if run is None:
+                    return None
+                totals = con.execute(
                     """
                     SELECT
-                        tool_name,
-                        COUNT(*) AS calls,
-                        SUM(cache_hit) AS cache_hits,
-                        ROUND(AVG(served_ms), 2) AS avg_served_ms,
-                        ROUND(SUM(billed_compute_ms), 2) AS total_billed_compute_ms,
-                        SUM(result_bytes) AS total_bytes,
-                        SUM(CASE WHEN status!='ok' THEN 1 ELSE 0 END) AS errors
+                        COUNT(*) AS total_logged_calls,
+                        SUM(CASE WHEN status='ok' AND tool_name != 'get_run_budget' THEN 1 ELSE 0 END) AS billed_calls,
+                        SUM(CASE WHEN cache_hit=1 THEN 1 ELSE 0 END) AS cache_hits,
+                        SUM(CASE WHEN status!='ok' THEN 1 ELSE 0 END) AS errors,
+                        COALESCE(SUM(backend_ms), 0.0) AS total_backend_ms,
+                        COALESCE(SUM(served_ms), 0.0) AS total_served_ms,
+                        COALESCE(SUM(CASE WHEN status='ok' AND tool_name != 'get_run_budget' THEN billed_compute_ms ELSE 0.0 END), 0.0) AS billed_compute_ms,
+                        COALESCE(SUM(result_bytes), 0) AS total_result_bytes,
+                        MIN(timestamp_utc) AS first_call_utc,
+                        MAX(timestamp_utc) AS last_call_utc
                     FROM tool_calls
                     WHERE run_id = ?
-                    GROUP BY tool_name
-                    ORDER BY calls DESC
                     """,
                     (run_id,),
-                ).fetchall()
-            ]
-            run_d = dict(run)
-            tot_d = dict(totals)
-            bc = int(tot_d["billed_calls"] or 0)
-            bm = float(tot_d["billed_compute_ms"] or 0.0)
-            max_c = int(run_d["budget_max_calls"])
-            max_m = float(run_d["budget_max_compute_ms"])
-            return {
-                "run": run_d,
-                "totals": tot_d,
-                "budget": {
-                    "max_calls": max_c,
-                    "calls_used": bc,
-                    "calls_remaining": (max_c - bc) if max_c > 0 else None,
-                    "max_compute_ms": max_m,
-                    "compute_ms_used": round(bm, 2),
-                    "compute_ms_remaining": round(max(0.0, max_m - bm), 2) if max_m > 0 else None,
-                },
-                "by_tool": by_tool,
-            }
+                ).fetchone()
+                by_tool = [
+                    dict(r)
+                    for r in con.execute(
+                        """
+                        SELECT
+                            tool_name,
+                            COUNT(*) AS calls,
+                            SUM(cache_hit) AS cache_hits,
+                            ROUND(AVG(served_ms), 2) AS avg_served_ms,
+                            ROUND(SUM(backend_ms), 2) AS total_backend_ms,
+                            ROUND(SUM(billed_compute_ms), 2) AS total_billed_compute_ms,
+                            SUM(result_bytes) AS total_bytes,
+                            SUM(CASE WHEN status!='ok' THEN 1 ELSE 0 END) AS errors
+                        FROM tool_calls
+                        WHERE run_id = ?
+                        GROUP BY tool_name
+                        ORDER BY calls DESC
+                        """,
+                        (run_id,),
+                    ).fetchall()
+                ]
+                run_d = dict(run)
+                run_d.pop("run_token_hash", None)
+                tot_d = dict(totals)
+                bc = int(tot_d["billed_calls"] or 0)
+                bm = float(tot_d["billed_compute_ms"] or 0.0)
+                max_c = int(run_d["budget_max_calls"])
+                max_m = float(run_d["budget_max_compute_ms"])
+                return {
+                    "run": run_d,
+                    "totals": tot_d,
+                    "budget": {
+                        "max_calls": max_c,
+                        "calls_used": bc,
+                        "calls_remaining": (max_c - bc) if max_c > 0 else None,
+                        "max_compute_ms": max_m,
+                        "compute_ms_used": round(bm, 2),
+                        "compute_ms_remaining": round(max(0.0, max_m - bm), 2) if max_m > 0 else None,
+                    },
+                    "by_tool": by_tool,
+                }
+            finally:
+                con.close()
 
     def export_run_calls(self, run_id: str) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as con:
-            rows = con.execute(
-                "SELECT * FROM tool_calls WHERE run_id = ? ORDER BY id ASC",
-                (run_id,),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        with self._lock:
+            con = self._connect()
+            try:
+                rows = con.execute(
+                    "SELECT * FROM tool_calls WHERE run_id = ? ORDER BY id ASC",
+                    (run_id,),
+                ).fetchall()
+                return [dict(r) for r in rows]
+            finally:
+                con.close()
 
     def get_global_stats(self) -> dict[str, Any]:
-        with self._lock, self._connect() as con:
-            cache_s = dict(con.execute(
-                """
-                SELECT
-                    COUNT(*) AS entries,
-                    COALESCE(SUM(hit_count), 0) AS total_hits,
-                    COALESCE(SUM(LENGTH(response_json)), 0) AS payload_bytes
-                FROM cache
-                """
-            ).fetchone())
-            calls_s = dict(con.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_calls,
-                    COALESCE(SUM(cache_hit), 0) AS total_cache_hits,
-                    COALESCE(SUM(backend_ms), 0.0) AS total_backend_ms,
-                    COALESCE(SUM(served_ms), 0.0) AS total_served_ms,
-                    COALESCE(SUM(billed_compute_ms), 0.0) AS total_billed_compute_ms
-                FROM tool_calls
-                """
-            ).fetchone())
-            runs = [
-                dict(r)
-                for r in con.execute(
+        with self._lock:
+            con = self._connect()
+            try:
+                cache_s = dict(con.execute(
                     """
-                    SELECT r.run_id, r.model, r.eval_name, r.budget_max_calls, r.budget_max_compute_ms,
-                           r.blind_mode, r.created_at_utc,
-                           COUNT(c.id) AS calls,
-                           COALESCE(SUM(c.cache_hit), 0) AS cache_hits,
-                           ROUND(COALESCE(SUM(c.billed_compute_ms), 0.0), 1) AS billed_compute_ms
-                    FROM eval_runs r
-                    LEFT JOIN tool_calls c ON r.run_id = c.run_id AND c.status = 'ok' AND c.tool_name != 'get_run_budget'
-                    GROUP BY r.run_id
-                    ORDER BY r.created_at_utc DESC
-                    LIMIT 50
-                    """
-                ).fetchall()
-            ]
-            cache_by_tool = [
-                dict(r)
-                for r in con.execute(
-                    """
-                    SELECT tool_name, COUNT(*) AS entries, SUM(hit_count) AS hits,
-                           ROUND(AVG(original_backend_ms), 1) AS avg_backend_ms
+                    SELECT
+                        COUNT(*) AS entries,
+                        COALESCE(SUM(hit_count), 0) AS total_hits,
+                        COALESCE(SUM(LENGTH(response_json)), 0) AS payload_bytes
                     FROM cache
-                    GROUP BY tool_name
-                    ORDER BY entries DESC
                     """
-                ).fetchall()
-            ]
-            return {
-                "cache": cache_s,
-                "cache_by_tool": cache_by_tool,
-                "calls": calls_s,
-                "recent_runs": runs,
-            }
+                ).fetchone())
+                calls_s = dict(con.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_calls,
+                        COALESCE(SUM(cache_hit), 0) AS total_cache_hits,
+                        COALESCE(SUM(backend_ms), 0.0) AS total_backend_ms,
+                        COALESCE(SUM(served_ms), 0.0) AS total_served_ms,
+                        COALESCE(SUM(billed_compute_ms), 0.0) AS total_billed_compute_ms
+                    FROM tool_calls
+                    """
+                ).fetchone())
+                runs = [
+                    dict(r)
+                    for r in con.execute(
+                        """
+                        SELECT r.run_id, r.model, r.eval_name, r.eval_mode, r.locked,
+                               r.budget_max_calls, r.budget_max_compute_ms,
+                               r.blind_mode, r.created_at_utc,
+                               COUNT(c.id) AS calls,
+                               COALESCE(SUM(c.cache_hit), 0) AS cache_hits,
+                               ROUND(COALESCE(SUM(c.backend_ms), 0.0), 1) AS actual_backend_ms,
+                               ROUND(COALESCE(SUM(c.billed_compute_ms), 0.0), 1) AS billed_compute_ms
+                        FROM eval_runs r
+                        LEFT JOIN tool_calls c ON r.run_id = c.run_id AND c.status = 'ok' AND c.tool_name != 'get_run_budget'
+                        GROUP BY r.run_id
+                        ORDER BY r.created_at_utc DESC
+                        LIMIT 50
+                        """
+                    ).fetchall()
+                ]
+                cache_by_tool = [
+                    dict(r)
+                    for r in con.execute(
+                        """
+                        SELECT tool_name, COUNT(*) AS entries, SUM(hit_count) AS hits,
+                               ROUND(AVG(original_backend_ms), 1) AS avg_backend_ms
+                        FROM cache
+                        GROUP BY tool_name
+                        ORDER BY entries DESC
+                        """
+                    ).fetchall()
+                ]
+                return {
+                    "cache": cache_s,
+                    "cache_by_tool": cache_by_tool,
+                    "calls": calls_s,
+                    "recent_runs": runs,
+                }
+            finally:
+                con.close()

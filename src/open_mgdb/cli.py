@@ -37,18 +37,30 @@ def cmd_stats(args):
 
 def cmd_create_run(args):
     s = load_settings()
+    from .backends import OpenMGDBBackend
+    db_v = OpenMGDBBackend(s).db_version
     store = TelemetryCacheStore(s.telemetry_path)
-    row = store.ensure_run(
+    meta = json.loads(args.metadata) if args.metadata else {}
+    row, tok = store.create_run(
         RunSpec(
             run_id=args.run_id,
             model=args.model,
             eval_name=args.eval_name,
+            eval_mode=args.eval_mode,
             budget_max_calls=args.max_calls,
             budget_max_compute_ms=args.max_compute_ms,
             blind_mode=args.blind,
-        )
+            locked=args.locked,
+            db_version=db_v,
+        ),
+        metadata=meta,
+        issue_token=args.issue_token,
     )
-    print(json.dumps(row, indent=2))
+    row.pop("run_token_hash", None)
+    out = {"run": row}
+    if tok is not None:
+        out["run_token"] = tok
+    print(json.dumps(out, indent=2))
 
 
 def cmd_smoke_test(args):
@@ -125,6 +137,10 @@ def main():
     pcr.add_argument("--max-calls", type=int, default=0)
     pcr.add_argument("--max-compute-ms", type=int, default=0)
     pcr.add_argument("--blind", action="store_true")
+    pcr.add_argument("--eval-mode", default="local-only", choices=["local-only", "permissive-only", "full-coverage"])
+    pcr.add_argument("--locked", action="store_true")
+    pcr.add_argument("--issue-token", action="store_true")
+    pcr.add_argument("--metadata", default="{}")
     pcr.set_defaults(func=cmd_create_run)
 
     psm = sub.add_parser("smoke-test", help="Run end-to-end backend smoke tests")

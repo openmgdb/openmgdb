@@ -224,6 +224,7 @@ class OpenMGDBBackend:
                 "dn_ds": rec["dn_ds"],
                 "dn_ds_pairs": int(rec["dn_ds_pairs"]),
             },
+            "domain": rec["domain"],
             "aa_seq": rec["aa_seq"],
             "has_cds": bool(rec["has_cds"]),
         }
@@ -232,7 +233,6 @@ class OpenMGDBBackend:
                 "refseq_acc": rec["refseq_acc"],
                 "locus_tag": sanitize_text(rec["locus_tag"], 80),
                 "product": sanitize_text(rec["product"], 240),
-                "domain": rec["domain"],
                 "organism_name": sanitize_text(rec["organism_name"], 180),
                 "genus": sanitize_text(rec["genus"], 100),
                 "taxid": int(rec["taxid"]),
@@ -326,9 +326,9 @@ class OpenMGDBBackend:
                 "length": int(contig_row[2]) if contig_row else None,
                 "gc_content": float(contig_row[3]) if contig_row else None,
                 "is_circular": bool(contig_row[4]) if contig_row else False,
+                "domain": rec["domain"],
                 **({} if blind_mode else {
                     "description": sanitize_text(contig_row[1], 240) if contig_row else "",
-                    "domain": rec["domain"],
                     "organism_name": sanitize_text(rec["organism_name"], 180),
                     "host": sanitize_text(rec["host"], 120),
                 }),
@@ -540,12 +540,12 @@ class OpenMGDBBackend:
                 "assembly_accession": self._anon_id("GENOME", r[3]) if blind_mode else r[3],
                 "gene_index": int(r[4]),
                 "length_aa": int(r[5]),
+                "domain": r[7],
             }
             if not blind_mode:
                 m.update({
                     "refseq_acc": r[1],
                     "product": sanitize_text(r[6], 200),
-                    "domain": r[7],
                     "organism_name": sanitize_text(r[8], 160),
                     "genus": sanitize_text(r[9], 80),
                     "seq_rel_date": r[10],
@@ -818,13 +818,13 @@ class OpenMGDBBackend:
                     "pfam_summary": sanitize_text(r[9], 180),
                     "contig_id": self._anon_id("CONTIG", r[2]) if blind_mode else r[2],
                     "gene_index": int(r[4]),
+                    "domain": r[12],
                 }
                 if not blind_mode:
                     item.update({
                         "refseq_acc": r[1],
                         "assembly_accession": r[3],
                         "product": sanitize_text(r[6], 200),
-                        "domain": r[12],
                         "organism_name": sanitize_text(r[13], 160),
                         "genus": sanitize_text(r[14], 80),
                     })
