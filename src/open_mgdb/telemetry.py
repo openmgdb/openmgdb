@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 
-CACHE_SCHEMA_VERSION = 4
+CACHE_SCHEMA_VERSION = 5
 
 
 @dataclass
@@ -26,6 +26,8 @@ class RunSpec:
     blind_mode: bool = False
     locked: bool = False
     db_version: str = ""
+    strict_eval_only: bool = False
+    custom_blind_salt: bool = False
 
 
 class BudgetExceededError(Exception):
@@ -33,6 +35,10 @@ class BudgetExceededError(Exception):
         super().__init__(reason)
         self.reason = reason
         self.details = details
+
+
+class RunClosedError(RuntimeError):
+    """Raised when attempting to call a tool on a closed run."""
 
 
 class RunAlreadyLockedError(Exception):
@@ -153,6 +159,9 @@ class TelemetryCacheStore:
                 self._ensure_column(con, "eval_runs", "locked", "INTEGER NOT NULL DEFAULT 0")
                 self._ensure_column(con, "eval_runs", "run_token_hash", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "eval_runs", "db_version", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(con, "eval_runs", "closed_at", "TEXT NOT NULL DEFAULT ''")
+                self._ensure_column(con, "eval_runs", "strict_eval_only", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(con, "eval_runs", "custom_blind_salt", "INTEGER NOT NULL DEFAULT 0")
                 self._ensure_column(con, "tool_calls", "cache_key", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "db_version", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "eval_mode", "TEXT NOT NULL DEFAULT ''")
@@ -168,6 +177,29 @@ class TelemetryCacheStore:
             try:
                 row = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
                 return dict(row) if row is not None else None
+            finally:
+                con.close()
+
+
+    def close_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        """Permanently close a run so its token can no longer execute tool calls."""
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self._lock:
+            con = self._connect()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
+                if row is None:
+                    con.execute("ROLLBACK")
+                    return None
+                if not (row["closed_at"] or "").strip():
+                    con.execute("UPDATE eval_runs SET closed_at = ? WHERE run_id = ?", (now, run_id))
+                updated = con.execute("SELECT * FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
+                con.execute("COMMIT")
+                return dict(updated) if updated is not None else None
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
             finally:
                 con.close()
 
@@ -195,8 +227,9 @@ class TelemetryCacheStore:
                     """
                     INSERT INTO eval_runs
                     (run_id, model, eval_name, eval_mode, budget_max_calls, budget_max_compute_ms,
-                     blind_mode, locked, run_token_hash, db_version, created_at_utc, metadata_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     blind_mode, locked, run_token_hash, db_version, closed_at,
+                     strict_eval_only, custom_blind_salt, created_at_utc, metadata_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
                     """,
                     (
                         spec.run_id,
@@ -209,6 +242,8 @@ class TelemetryCacheStore:
                         1 if spec.locked else 0,
                         tok_hash,
                         spec.db_version,
+                        1 if spec.strict_eval_only else 0,
+                        1 if spec.custom_blind_salt else 0,
                         now,
                         json.dumps(metadata or {}, sort_keys=True),
                     ),
@@ -311,12 +346,16 @@ class TelemetryCacheStore:
             con = self._connect()
             try:
                 con.execute("BEGIN IMMEDIATE")
+                rchk = con.execute("SELECT closed_at FROM eval_runs WHERE run_id = ?", (run_id,)).fetchone()
+                if rchk is not None and (rchk["closed_at"] or "").strip():
+                    con.execute("ROLLBACK")
+                    raise RunClosedError(f"Run '{run_id}' is closed and no longer accepts tool calls.")
                 row = con.execute(
                     """
                     SELECT
                         SUM(CASE WHEN status IN ('ok', 'pending') AND tool_name != 'get_run_budget' THEN 1 ELSE 0 END) AS calls_used,
                         COALESCE(SUM(CASE WHEN status IN ('ok', 'pending') AND tool_name != 'get_run_budget' THEN billed_compute_ms ELSE 0.0 END), 0.0) AS compute_used,
-                        SUM(CASE WHEN status IN ('error', 'blocked') THEN 1 ELSE 0 END) AS err_count
+                        SUM(CASE WHEN status IN ('error', 'blocked') AND COALESCE(error_code, '') NOT IN ('RUN_TOKEN_INVALID', 'RUN_NOT_REGISTERED', 'RUN_CLOSED') THEN 1 ELSE 0 END) AS err_count
                     FROM tool_calls
                     WHERE run_id = ?
                     """,

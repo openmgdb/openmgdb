@@ -19,12 +19,13 @@ import duckdb
 from .config import Settings
 
 # Strict input allowlists (defense against injection / path traversal)
-RE_SAFE_ID = re.compile(r"^[A-Za-z0-9._|:-]{1,80}$")
+RE_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 RE_AA_CLEAN = re.compile(r"^[ACDEFGHIKLMNPQRSTVWYXBZJUO*]+$")
 RE_PDB_ID = re.compile(r"^[0-9][A-Za-z0-9]{3}(_[A-Za-z0-9]{1,4})?$")
 RE_UNIPROT_ID = re.compile(r"^[OPQ][0-9][A-Z0-9]{3}[0-9]$|^[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}$")
 RE_CTRL = re.compile(r"[\x00-\x1f\x7f]+")
 FOLDSEEK_MAX_SEQS = 200
+MMSEQS_REPS_MAX_SEQS = 300
 
 
 def sanitize_text(val: Any, max_len: int = 240) -> str:
@@ -42,7 +43,7 @@ def sanitize_text(val: Any, max_len: int = 240) -> str:
 def validate_safe_id(val: str, field: str = "id") -> str:
     s = (val or "").strip()
     if not RE_SAFE_ID.match(s) or ".." in s:
-        raise ValueError(f"Invalid {field}: must match [A-Za-z0-9._|:-]{{1,80}}")
+        raise ValueError(f"Invalid {field}: must match [A-Za-z0-9._-]{{1,80}}")
     return s
 
 
@@ -180,11 +181,15 @@ class OpenMGDBBackend:
             "mmseqs_ready": self.s.mmseqs_proteins_db.exists(),
         }
 
-    def _resolve_protein_row(self, identifier: str) -> Optional[dict[str, Any]]:
+    def _resolve_protein_row(self, identifier: str, blind_mode: bool = False) -> Optional[dict[str, Any]]:
         ident = validate_safe_id(identifier, "protein_id")
+        if blind_mode and not ident.startswith("MGP"):
+            return None
         con = self._con()
+        where_clause = "WHERE p.protein_id = ?" if blind_mode else "WHERE p.protein_id = ? OR p.refseq_acc = ?"
+        params = [ident] if blind_mode else [ident, ident]
         row = con.execute(
-            """
+            f"""
             SELECT p.protein_id, p.refseq_acc, p.contig_id, p.assembly_accession,
                    p.gene_index, p.start_pos, p.end_pos, p.strand, p.exon_count,
                    p.length_aa, p.product, p.locus_tag, p.cluster_id,
@@ -197,10 +202,10 @@ class OpenMGDBBackend:
             FROM proteins p
             JOIN genomes g ON p.assembly_accession = g.assembly_accession
             JOIN clusters c ON p.cluster_id = c.cluster_id
-            WHERE p.protein_id = ? OR p.refseq_acc = ?
+            {where_clause}
             LIMIT 1
             """,
-            [ident, ident],
+            params,
         ).fetchone()
         if row is None:
             return None
@@ -214,9 +219,9 @@ class OpenMGDBBackend:
         return "".join(lines).upper()
 
     def get_protein_details(self, protein_id: str, include_cds: bool = False, blind_mode: bool = False) -> dict[str, Any]:
-        rec = self._resolve_protein_row(protein_id)
+        rec = self._resolve_protein_row(protein_id, blind_mode=blind_mode)
         if rec is None:
-            return {"found": False, "error": f"Protein '{protein_id}' not found."}
+            return {"found": False, "error": "Protein not found."}
 
         con = self._con()
         pfam_rows = con.execute(
@@ -304,9 +309,9 @@ class OpenMGDBBackend:
     ) -> dict[str, Any]:
         window_genes = max(1, min(30, int(window_genes)))
         dna_flank_bp = max(0, min(10000, int(dna_flank_bp)))
-        rec = self._resolve_protein_row(protein_id)
+        rec = self._resolve_protein_row(protein_id, blind_mode=blind_mode)
         if rec is None:
-            return {"found": False, "error": f"Protein '{protein_id}' not found."}
+            return {"found": False, "error": "Protein not found."}
 
         con = self._con()
         contig_row = con.execute(
@@ -413,8 +418,8 @@ class OpenMGDBBackend:
         blind_mode: bool = False,
     ) -> dict[str, Any]:
         cid = validate_safe_id(contig_id, "contig_id")
-        if blind_mode and cid.startswith("CONTIG_"):
-            return {"found": False, "error": "In blind mode, retrieve DNA via get_genomic_neighborhood(protein_id, include_dna=True)."}
+        if blind_mode:
+            return {"found": False, "error": "get_contig_dna is disabled in blind mode; use get_genomic_neighborhood(protein_id, include_dna=True)."}
         con = self._con()
         crow = con.execute(
             """
@@ -515,7 +520,7 @@ class OpenMGDBBackend:
 
         crow = con.execute("SELECT * FROM clusters WHERE cluster_id = ?", [cid]).fetchone()
         if crow is None:
-            return {"found": False, "error": f"Cluster '{cid}' not found."}
+            return {"found": False, "error": "Cluster not found."}
         ccols = [d[0] for d in con.description]
         cdict = dict(zip(ccols, crow))
 
@@ -766,6 +771,7 @@ class OpenMGDBBackend:
         min_seq_id: float = 0.0,
         evalue: float = 1e-3,
         sensitivity: float = 5.7,
+        representatives_only: bool = False,
         blind_mode: bool = False,
     ) -> dict[str, Any]:
         max_hits = max(1, min(200, int(max_hits)))
@@ -776,9 +782,11 @@ class OpenMGDBBackend:
         q_clean = (query or "").strip()
         resolved_from = None
         if len(q_clean) <= 80 and RE_SAFE_ID.match(q_clean) and not (len(q_clean) >= 30 and RE_AA_CLEAN.match(q_clean.upper())):
-            rec = self._resolve_protein_row(q_clean)
+            if blind_mode and not q_clean.startswith("MGP"):
+                raise ValueError("In blind mode, protein ID queries must use internal MGP identifiers.")
+            rec = self._resolve_protein_row(q_clean, blind_mode=blind_mode)
             if rec is None:
-                raise ValueError(f"Query '{q_clean}' looks like an ID but was not found in open-mgdb.")
+                raise ValueError("Protein ID not found in open-mgdb.")
             aa = rec["aa_seq"]
             resolved_from = rec["protein_id"]
         else:
@@ -792,15 +800,19 @@ class OpenMGDBBackend:
             mm_tmp = work / "tmp"
             mm_tmp.mkdir()
 
+            target_db = self.s.mmseqs_reps_db if representatives_only else self.s.mmseqs_proteins_db
+            if not target_db.exists():
+                raise RuntimeError(f"MMseqs2 target database '{target_db.name}' is not built.")
+            max_seqs_cap = max(max_hits * 4, MMSEQS_REPS_MAX_SEQS) if representatives_only else max(max_hits * 2, 100)
             self._run_subproc(
                 [
                     "mmseqs", "easy-search",
-                    str(q_faa), str(self.s.mmseqs_proteins_db), str(out_tsv), str(mm_tmp),
+                    str(q_faa), str(target_db), str(out_tsv), str(mm_tmp),
                     "--threads", str(self.s.search_threads),
                     "-e", str(evalue),
                     "--min-seq-id", str(min_seq_id),
                     "-s", str(sensitivity),
-                    "--max-seqs", str(max(max_hits * 2, 100)),
+                    "--max-seqs", str(max_seqs_cap),
                     "--format-output", "target,fident,alnlen,qstart,qend,tstart,tend,qcov,tcov,evalue,bits",
                     "-v", "0",
                 ],
@@ -831,7 +843,7 @@ class OpenMGDBBackend:
                             break
 
             if not raw_hits:
-                return {"query_length_aa": len(aa), "resolved_from": resolved_from, "hit_count": 0, "hits": []}
+                return {"query_length_aa": len(aa), "resolved_from": resolved_from, "representatives_only": bool(representatives_only), "hit_count": 0, "hits": []}
 
             ids = [h["protein_id"] for h in raw_hits]
             placeholders = ",".join(["?"] * len(ids))
@@ -881,6 +893,7 @@ class OpenMGDBBackend:
             return {
                 "query_length_aa": len(aa),
                 "resolved_from": resolved_from,
+                "representatives_only": bool(representatives_only),
                 "hit_count": len(enriched),
                 "hits": enriched,
             }
@@ -951,9 +964,11 @@ class OpenMGDBBackend:
                 )
             else:
                 if mode == "protein_id":
-                    rec = self._resolve_protein_row(q_raw)
+                    if blind_mode and not q_raw.startswith("MGP"):
+                        raise ValueError("In blind mode, protein ID queries must use internal MGP identifiers.")
+                    rec = self._resolve_protein_row(q_raw, blind_mode=blind_mode)
                     if rec is None:
-                        raise ValueError(f"Protein '{q_raw}' not found in open-mgdb.")
+                        raise ValueError("Protein ID not found in open-mgdb.")
                     aa = rec["aa_seq"]
                     resolved_from = rec["protein_id"]
                 else:

@@ -16,6 +16,7 @@ class Settings:
     contigs_bgz: Path
     cds_bgz: Path
     mmseqs_proteins_db: Path
+    mmseqs_reps_db: Path
     foldseek_pdb_db: Path
     foldseek_afdb_sp_db: Path
     foldseek_bfvd_db: Path
@@ -45,6 +46,7 @@ def load_settings() -> Settings:
         contigs_bgz=db_dir / "contigs.fna.bgz",
         cds_bgz=db_dir / "cds.fna.bgz",
         mmseqs_proteins_db=db_dir / "mmseqs/proteins_db",
+        mmseqs_reps_db=db_dir / "mmseqs/reps_db",
         foldseek_pdb_db=data_dir / "structures/pdb",
         foldseek_afdb_sp_db=data_dir / "structures/afdb_sp",
         foldseek_bfvd_db=data_dir / "structures/bfvd",
