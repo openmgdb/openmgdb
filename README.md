@@ -20,6 +20,46 @@ Second, the **license split is enforced in code**. Public biology databases mix 
 
 Third, the **binaries and guardrails are packaged**. `Dockerfile` pins checksum-verified upstream release archives for `MMseqs2` (`18-8cc5c`, MIT) and `Foldseek` (`11-b853a93`, GPL-3.0) on Debian slim, and `flake.nix` provides a pinned Nix dev shell for Linux and macOS (note Debian base OS packages remain subject to upstream distro updates). Upstream biological archives also contain arbitrary user-submitted text (study notes, organism fields, PDB headers), so the server runs a uniform recursive sanitizer over Tier 1/2 upstream responses before handing them to a model, strips PDB inputs to `ATOM`/`HETATM` coordinate lines, never calls `shell=True`, pins outbound HTTP to a hardcoded host allowlist without redirects, bounds streamed response sizes and concurrent heavy search subprocesses, enables Host/Origin DNS-rebinding protection across all routes by default, and binds to `127.0.0.1` by default.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    Clients["MCP Clients<br/>Streamable HTTP (/mcp) or stdio"]
+    Harness["Eval Harness & Admin<br/>REST API Clients"]
+
+    subgraph Server["openmgdb Server (server.py)"]
+        Guard["HTTP Security Middleware<br/>Host/Origin DNS-Rebinding · Bearer Auth · X-Admin-Token"]
+        Dispatch["_dispatch() MCP Gateway (23 tools)<br/>Locked Run Tokens · Eval Mode · Blind Mode · Atomic Budgets"]
+        AdminREST["REST Telemetry & Admin Routes<br/>/health · /runs* · /stats · /cache/stats"]
+        Guard --> Dispatch
+        Guard --> AdminREST
+    end
+
+    SQLite[("SQLite WAL (telemetry.py)<br/>eval_runs · tool_calls JSONL · Tier 0 & 1 cache")]
+
+    subgraph Tier0["Tier 0: Local Core (8 tools · cached)"]
+        Backend["OpenMGDBBackend (backends.py)<br/>Read-only DuckDB · faidx · Heavy Search Semaphore"]
+        Snapshot[("69.88 GiB Core Snapshot (Cloudflare R2)<br/>DuckDB 3.8 GiB · MMseqs2 37.6 GiB<br/>Foldseek + ProstT5 24.5 GiB · BGZF DNA 1.3 GiB")]
+        Backend --> Snapshot
+    end
+
+    subgraph Live["Live Proxy Layer (proxies.py)"]
+        Proxy["LiveProxyClient<br/>17-Host SSRF Allowlist · Rate Limiter · Response Sanitizer"]
+        T1["Tier 1: Permissive Live (11 tools · cached 7d)<br/>EBI HMMER (MGnify30/UniProt) · NCBI QBLAST<br/>Logan S3 + 6-frame MMseqs2 · Ensembl · UniProt<br/>InterPro · ENA · NCBI · MGnify · PRIDE · Europe PMC"]
+        T2["Tier 2: ShareAlike / Custom (4 tools · NEVER cached)<br/>GTDB R232 · Remote Foldseek (ESM Atlas, AFDB50)<br/>EMBL SPIRE · DOE JGI Portal"]
+        Proxy -->|"cacheable=True"| T1
+        Proxy -.->|"cacheable=False · args hashed"| T2
+    end
+
+    Clients -->|"HTTP /mcp"| Guard
+    Clients -.->|"stdio"| Dispatch
+    Harness --> Guard
+    Dispatch <-->|"atomic reserve/finalize + T0/T1 cache"| SQLite
+    AdminREST <-->|"run lifecycle & exports"| SQLite
+    Dispatch -->|"Tier 0"| Backend
+    Dispatch -->|"Tier 1 & 2"| Proxy
+```
+
 ## Tools and license tiers (23 MCP tools)
 
 | Tier | Tools | Licenses | Storage / Cache |
