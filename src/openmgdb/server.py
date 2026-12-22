@@ -17,7 +17,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 from . import __version__
 from .backends import OpenMGDBBackend, looks_like_protein_id
 from .config import Settings, load_settings
-from .proxies import LiveProxyClient
+from .proxies import LiveProxyClient, redact_secrets, sanitize_proxy_response
 from .telemetry import (
     BudgetExceededError,
     RunAlreadyLockedError,
@@ -25,11 +25,13 @@ from .telemetry import (
     RunExpiredError,
     RunSpec,
     TelemetryCacheStore,
+    canonical_json,
     make_cache_key,
     verify_token,
 )
 
 logger = logging.getLogger("openmgdb")
+MAX_REST_BODY_BYTES = 65_536
 
 
 def _parse_int_header(headers: dict[str, str], key: str, default: int = 0) -> int:
@@ -60,9 +62,17 @@ def _parse_eval_mode(headers: dict[str, str]) -> str:
 
 def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenMGDBBackend, TelemetryCacheStore]:
     s = settings or load_settings()
+    if s.strict_eval_only and not s.admin_token:
+        raise RuntimeError("OPENMGDB_STRICT_EVAL_ONLY=1 requires OPENMGDB_ADMIN_TOKEN to be configured.")
     backend = OpenMGDBBackend(s)
-    proxies = LiveProxyClient(root=s.root, tmp_dir=s.tmp_dir, search_threads=s.search_threads, heavy_sem=backend.heavy_sem)
-    store = TelemetryCacheStore(s.telemetry_path)
+    proxies = LiveProxyClient(
+        root=s.root,
+        tmp_dir=s.tmp_dir,
+        search_threads=s.search_threads,
+        heavy_sem=backend.heavy_sem,
+        heavy_timeout_s=s.heavy_wait_timeout_s,
+    )
+    store = TelemetryCacheStore(s.telemetry_path, recover_pending=True)
     started_at = time.time()
     blind_salt_fp = hashlib.sha256(s.blind_salt.encode("utf-8")).hexdigest()[:16]
 
@@ -90,11 +100,26 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         run_token = (hdrs.get("x-eval-run-token") or "").strip()
         existing = store.get_run(run_id)
         if existing is not None and int(existing.get("locked") or 0):
-            token_ok = verify_token(run_token, existing.get("run_token_hash") or "")
+            token_ok = verify_token(
+                run_token,
+                existing.get("run_token_hash") or "",
+                require_token=bool(s.strict_eval_only),
+            )
             eff_mode = existing.get("eval_mode") or "full-coverage"
             eff_blind = bool(existing.get("blind_mode"))
             if not token_ok:
                 return existing, eff_blind, eff_mode, "RUN_TOKEN_INVALID"
+            if s.strict_eval_only:
+                if not int(existing.get("strict_eval_only") or 0):
+                    return existing, eff_blind, eff_mode, "RUN_POLICY_MISMATCH"
+                if not int(existing.get("admin_token_configured") or 0):
+                    return existing, eff_blind, eff_mode, "RUN_POLICY_MISMATCH"
+                run_salt_fp = (existing.get("blind_salt_fp") or "").strip()
+                if run_salt_fp != blind_salt_fp:
+                    return existing, eff_blind, eff_mode, "RUN_POLICY_MISMATCH"
+                run_db_ver = (existing.get("db_version") or "").strip()
+                if run_db_ver and run_db_ver != backend.db_version:
+                    return existing, eff_blind, eff_mode, "RUN_POLICY_MISMATCH"
             if (existing.get("closed_at") or "").strip():
                 return existing, eff_blind, eff_mode, "RUN_CLOSED"
             exp = (existing.get("expires_at") or "").strip()
@@ -171,6 +196,8 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         if auth_err:
             if auth_err == "RUN_NOT_REGISTERED":
                 msg = f"Run '{run_id}' is not pre-registered as a locked eval run."
+            elif auth_err == "RUN_POLICY_MISMATCH":
+                msg = f"Run '{run_id}' does not match current strict server policy or blind salt."
             elif auth_err == "RUN_CLOSED":
                 msg = f"Run '{run_id}' is closed and no longer accepts tool calls."
             elif auth_err == "RUN_EXPIRED":
@@ -178,6 +205,12 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
             else:
                 msg = f"Invalid or missing X-Eval-Run-Token for locked run '{run_id}'."
             return {"ok": False, "error": msg, "error_code": auth_err}
+
+        logged_args = (
+            {"redacted_tier2_args_sha256": hashlib.sha256(canonical_json(args).encode("utf-8")).hexdigest()[:16]}
+            if tier == "tier2_passthrough"
+            else args
+        )
 
         blocked_reason = None
         blocked_code = None
@@ -198,7 +231,7 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
                 "eval_mode": eval_mode, "blind_mode": blind_mode,
             }
             store.log_event(
-                run_id=run_id, model=model, tool_name=tool_name, cache_key=cache_key, args=args,
+                run_id=run_id, model=model, tool_name=tool_name, cache_key=cache_key, args=logged_args,
                 served_ms=served_ms, result_bytes=len(json.dumps(err_payload)),
                 status="blocked", error_code=blocked_code,
                 db_version=backend.db_version, eval_mode=eval_mode, blind_mode=blind_mode,
@@ -207,7 +240,7 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
 
         try:
             call_id = store.reserve_call(
-                run_row=run_row, tool_name=tool_name, cache_key=cache_key, args=args,
+                run_row=run_row, tool_name=tool_name, cache_key=cache_key, args=logged_args,
                 db_version=backend.db_version, eval_mode=eval_mode, blind_mode=blind_mode,
                 billable=billable,
             )
@@ -237,6 +270,8 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
             else:
                 bt0 = time.perf_counter()
                 result = fn(blind_mode)
+                if tier != "tier0_local_permissive":
+                    result = sanitize_proxy_response(result)
                 backend_ms = (time.perf_counter() - bt0) * 1000.0
                 billed_ms = backend_ms if billable else 0.0
                 if cacheable and result.get("status") != "PENDING":
@@ -265,34 +300,41 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
                 "eval_mode": eval_mode,
                 "blind_mode": blind_mode,
                 "locked": bool(run_row.get("locked")),
-                "billed_compute_ms": round(billed_ms, 2),
                 "calls_used": calls_used,
                 "calls_remaining": (max_calls - calls_used) if max_calls > 0 else None,
-                "compute_ms_used": round(compute_used, 2),
-                "compute_ms_remaining": round(max(0.0, max_compute - compute_used), 2) if max_compute > 0 else None,
             }
             if not blind_mode:
+                tele_obj["billed_compute_ms"] = round(billed_ms, 2)
+                tele_obj["compute_ms_used"] = round(compute_used, 2)
+                tele_obj["compute_ms_remaining"] = round(max(0.0, max_compute - compute_used), 2) if max_compute > 0 else None
                 tele_obj["cache_hit"] = cache_hit
                 tele_obj["served_ms"] = round(served_ms, 2)
                 tele_obj["actual_backend_ms"] = round(backend_ms, 2)
+            elif max_compute > 0:
+                # Coarsen compute telemetry in blind runs with compute budgets to limit cache-timing side channels
+                tele_obj["compute_ms_used"] = round(compute_used / 100.0) * 100.0
+                tele_obj["compute_ms_remaining"] = round(max(0.0, max_compute - compute_used) / 100.0) * 100.0
             out["_telemetry"] = tele_obj
             return out
         except Exception as exc:
             served_ms = (time.perf_counter() - t0) * 1000.0
+            safe_detail = redact_secrets(str(exc)).strip().replace("\n", " ")[:300]
             if isinstance(exc, ValueError):
-                err_msg = str(exc)[:400]
+                err_msg = redact_secrets(str(exc))[:400]
             else:
-                logger.exception("Tool '%s' failed (run_id=%s)", tool_name, run_id)
+                logger.error("Tool '%s' failed (run_id=%s, error=%s): %s", tool_name, run_id, type(exc).__name__, safe_detail)
                 if blind_mode:
                     err_msg = f"Tool execution failed ({type(exc).__name__})."
                 else:
-                    detail = str(exc).strip().replace("\n", " ")[:300]
-                    err_msg = f"{type(exc).__name__}: {detail}" if detail else f"Tool execution failed ({type(exc).__name__})."
-            store.finalize_call(
-                call_id, run_id=run_id, cache_hit=False, backend_ms=0.0, served_ms=served_ms,
-                billed_compute_ms=0.0, result_bytes=len(err_msg), result_count=0,
-                status="error", error_code=type(exc).__name__,
-            )
+                    err_msg = f"{type(exc).__name__}: {safe_detail}" if safe_detail else f"Tool execution failed ({type(exc).__name__})."
+            try:
+                store.finalize_call(
+                    call_id, run_id=run_id, cache_hit=False, backend_ms=0.0, served_ms=served_ms,
+                    billed_compute_ms=0.0, result_bytes=len(err_msg), result_count=0,
+                    status="error", error_code=type(exc).__name__,
+                )
+            except Exception as fin_exc:
+                logger.error("Failed to finalize call %s: %s", call_id, type(fin_exc).__name__)
             return {"ok": False, "error": err_msg, "error_type": type(exc).__name__}
 
     # =========================================================================
@@ -375,15 +417,21 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         max_errors = (max_calls * 2) if (locked and max_calls > 0) else None
         error_locked = bool(max_errors is not None and errors_used >= max_errors)
         calls_rem = (0 if error_locked else max(0, max_calls - calls_used)) if max_calls > 0 else None
-        return {
+        resp_bud: dict[str, Any] = {
             "run_id": run_row["run_id"], "model": run_row["model"], "eval_name": run_row["eval_name"],
             "eval_mode": eval_mode, "blind_mode": blind_mode, "db_version": backend.db_version,
             "calls_used": calls_used, "budget_max_calls": max_calls,
             "calls_remaining": calls_rem,
             "errors_used": errors_used, "max_errors": max_errors, "error_cap_exhausted": error_locked,
-            "compute_ms_used": round(compute_used, 2), "budget_max_compute_ms": max_compute,
-            "compute_ms_remaining": round(max(0.0, max_compute - compute_used), 2) if max_compute > 0 else None,
+            "budget_max_compute_ms": max_compute,
         }
+        if not blind_mode:
+            resp_bud["compute_ms_used"] = round(compute_used, 2)
+            resp_bud["compute_ms_remaining"] = round(max(0.0, max_compute - compute_used), 2) if max_compute > 0 else None
+        elif max_compute > 0:
+            resp_bud["compute_ms_used"] = round(compute_used / 100.0) * 100.0
+            resp_bud["compute_ms_remaining"] = round(max(0.0, max_compute - compute_used) / 100.0) * 100.0
+        return resp_bud
 
     # =========================================================================
     # TIER 1: PERMISSIVE GLOBAL LIVE APIs (BILLION-PROTEIN + LOGAN + ENSEMBL -> CACHEABLE)
@@ -500,7 +548,7 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         args = {"query": query.strip(), "limit": limit, "preprints_only": preprints_only}
         return _dispatch(ctx, "search_literature", args, lambda _: proxies.search_literature(**args),
                          tier="tier1_permissive_live", source_label="Europe PMC (ebi.ac.uk/europepmc)",
-                         license_label="Open Metadata / CC BY OA", cacheable=True, allow_in_blind=False)
+                         license_label="Open Metadata (OA Abstracts Only)", cacheable=True, allow_in_blind=False)
 
     # =========================================================================
     # TIER 2: SHAREALIKE (CC BY-SA 4.0) & CUSTOM TERMS -> STRICT NO-CACHE PROXY!
@@ -580,8 +628,14 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         denied = _require_admin(request)
         if denied:
             return denied
+        ctype = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
+        raw_body = await request.body()
+        if len(raw_body) > MAX_REST_BODY_BYTES:
+            return JSONResponse({"error": f"Request body exceeds {MAX_REST_BODY_BYTES} bytes"}, status_code=413)
         try:
-            body = await request.json()
+            body = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return JSONResponse({"error": "Request body must be valid JSON"}, status_code=400)
         if not isinstance(body, dict):
@@ -589,6 +643,8 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         run_id = str(body.get("run_id", "")).strip()
         if not run_id:
             return JSONResponse({"error": "run_id is required"}, status_code=400)
+        if len(run_id) > 100:
+            return JSONResponse({"error": "run_id must be <= 100 characters"}, status_code=400)
         em = str(body.get("eval_mode", "full-coverage")).strip().lower()
         if em not in ("local-only", "permissive-only", "full-coverage"):
             return JSONResponse({"error": f"Invalid eval_mode '{em}'"}, status_code=400)
@@ -601,6 +657,13 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
             return JSONResponse({"error": "budget_max_calls must be an integer in [0, 10000000]"}, status_code=400)
         if isinstance(raw_bms, bool) or not isinstance(raw_bms, int) or raw_bms < 0 or raw_bms > 1_000_000_000_000:
             return JSONResponse({"error": "budget_max_compute_ms must be an integer in [0, 1000000000000]"}, status_code=400)
+        locked_req = bool(body.get("locked", False))
+        issue_tok = bool(body.get("issue_token", False))
+        if s.strict_eval_only and (not locked_req or not issue_tok):
+            return JSONResponse(
+                {"error": "strict_eval_only requires locked=true and issue_token=true"},
+                status_code=400,
+            )
         ttl_s = raw_ttl
         expires_at = (
             (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=ttl_s)).isoformat()
@@ -608,14 +671,14 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
             else ""
         )
         spec = RunSpec(
-            run_id=run_id[:100],
+            run_id=run_id,
             model=str(body.get("model", "unknown"))[:100],
             eval_name=str(body.get("eval_name", "eval"))[:100],
             eval_mode=em,
             budget_max_calls=raw_bmc,
             budget_max_compute_ms=raw_bms,
             blind_mode=bool(body.get("blind_mode", False)),
-            locked=bool(body.get("locked", False)),
+            locked=locked_req,
             db_version=backend.db_version,
             strict_eval_only=bool(s.strict_eval_only),
             custom_blind_salt=bool(s.blind_salt and s.blind_salt != "open-mgdb-blind-v1"),
@@ -624,7 +687,6 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
             expires_at=expires_at,
         )
         meta = body.get("metadata") if isinstance(body.get("metadata"), dict) else None
-        issue_tok = bool(body.get("issue_token", False))
         try:
             row, raw_token = await anyio.to_thread.run_sync(lambda: store.create_run(spec, metadata=meta, issue_token=issue_tok))
         except RunAlreadyLockedError as exc:
@@ -641,6 +703,9 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         denied = _require_admin(request)
         if denied:
             return denied
+        raw_body = await request.body()
+        if len(raw_body) > MAX_REST_BODY_BYTES:
+            return JSONResponse({"error": f"Request body exceeds {MAX_REST_BODY_BYTES} bytes"}, status_code=413)
         run_id = request.path_params["run_id"]
         row = await anyio.to_thread.run_sync(store.close_run, run_id)
         if row is None:
@@ -732,22 +797,6 @@ def build_http_app(host: str = "127.0.0.1", stateless_http: bool = False, settin
 
     from starlette.middleware.base import BaseHTTPMiddleware
 
-    class HostOriginGuardMiddleware(BaseHTTPMiddleware):
-        """Enforce Host/Origin DNS-rebinding & CSRF protection across REST admin/telemetry routes."""
-
-        async def dispatch(self, request: Request, call_next):
-            if request.url.path in ("/health", "/mcp"):
-                return await call_next(request)
-            req_host = request.headers.get("host", "")
-            if not req_host or not _match_host_or_origin(req_host, ts.allowed_hosts):
-                return JSONResponse({"error": "Invalid Host header"}, status_code=421)
-            origin = request.headers.get("origin")
-            if origin and not _match_host_or_origin(origin, ts.allowed_origins):
-                return JSONResponse({"error": "Invalid Origin header"}, status_code=403)
-            return await call_next(request)
-
-    app.add_middleware(HostOriginGuardMiddleware)
-
     if s.api_key:
         expected_hdr = f"Bearer {s.api_key}"
 
@@ -761,4 +810,20 @@ def build_http_app(host: str = "127.0.0.1", stateless_http: bool = False, settin
                 return await call_next(request)
 
         app.add_middleware(BearerAuthMiddleware)
+
+    class HostOriginGuardMiddleware(BaseHTTPMiddleware):
+        """Enforce single-Host and Origin DNS-rebinding & CSRF protection across REST routes."""
+
+        async def dispatch(self, request: Request, call_next):
+            if request.url.path == "/mcp":
+                return await call_next(request)
+            hosts = request.headers.getlist("host")
+            if len(hosts) != 1 or not _match_host_or_origin(hosts[0], ts.allowed_hosts):
+                return JSONResponse({"error": "Invalid Host header"}, status_code=421)
+            origins = request.headers.getlist("origin")
+            if len(origins) > 1 or (len(origins) == 1 and not _match_host_or_origin(origins[0], ts.allowed_origins)):
+                return JSONResponse({"error": "Invalid Origin header"}, status_code=403)
+            return await call_next(request)
+
+    app.add_middleware(HostOriginGuardMiddleware)
     return app, mcp, backend, store

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Select a phylogenetically diverse, temporal-holdout-aware genome cohort and download it."""
+import argparse
 import csv
 import json
 import os
@@ -185,6 +186,10 @@ def select_diverse(rows, domain, target_n, priority_genera, min_recent=0, max_si
     return out
 
 def main():
+    ap = argparse.ArgumentParser(description="Select and download RefSeq genome cohort for openmgdb.")
+    ap.add_argument("--allow-partial", action="store_true", help="Allow continuing even if mandatory genome/viral files are missing.")
+    args = ap.parse_args()
+
     arch = select_diverse(load_summary("archaea"), "Archaea", target_n=120, priority_genera=PRIORITY_ARCH_GENERA, min_recent=10, max_size=12_000_000)
     bact = select_diverse(load_summary("bacteria"), "Bacteria", target_n=350, priority_genera=PRIORITY_BACT_GENERA, min_recent=100, max_size=14_000_000)
 
@@ -257,17 +262,36 @@ def main():
         res = subprocess.run(cmd)
         print("aria2c exit code:", res.returncode)
 
-    # Verify downloaded counts
+    # Verify downloaded counts (mandatory: viral gbff + fna/gff/faa for every genome; cds is optional on some assemblies)
     have_fna = have_gff = have_faa = have_cds = 0
+    missing_mandatory = []
+    for k, url in manifest["viral_bulk"].items():
+        fname = url.split("/")[-1]
+        vp = viral_dir / fname
+        if not vp.exists() or vp.stat().st_size == 0:
+            missing_mandatory.append(f"viral/{fname}")
     for g in cohort:
         gdir = GENOMES_DIR / g["domain"].lower() / g["assembly_accession"]
         p = g["file_prefix"]
-        if (gdir / (p + "_genomic.fna.gz")).exists(): have_fna += 1
-        if (gdir / (p + "_genomic.gff.gz")).exists(): have_gff += 1
-        if (gdir / (p + "_protein.faa.gz")).exists(): have_faa += 1
-        if (gdir / (p + "_cds_from_genomic.fna.gz")).exists(): have_cds += 1
+        fna_ok = (gdir / (p + "_genomic.fna.gz")).exists() and (gdir / (p + "_genomic.fna.gz")).stat().st_size > 0
+        gff_ok = (gdir / (p + "_genomic.gff.gz")).exists() and (gdir / (p + "_genomic.gff.gz")).stat().st_size > 0
+        faa_ok = (gdir / (p + "_protein.faa.gz")).exists() and (gdir / (p + "_protein.faa.gz")).stat().st_size > 0
+        cds_ok = (gdir / (p + "_cds_from_genomic.fna.gz")).exists() and (gdir / (p + "_cds_from_genomic.fna.gz")).stat().st_size > 0
+        if fna_ok: have_fna += 1
+        if gff_ok: have_gff += 1
+        if faa_ok: have_faa += 1
+        if cds_ok: have_cds += 1
+        if not (fna_ok and gff_ok and faa_ok):
+            missing_mandatory.append(g["assembly_accession"])
     print(f"Downloaded genomes verified: fna={have_fna}/{len(cohort)}, gff={have_gff}/{len(cohort)}, faa={have_faa}/{len(cohort)}, cds={have_cds}/{len(cohort)}")
     print("Viral files:", [p.name for p in sorted(viral_dir.iterdir())])
+    if missing_mandatory and not args.allow_partial:
+        print(
+            f"ERROR: {len(missing_mandatory)} mandatory download(s) missing or empty (e.g. {missing_mandatory[:5]}). "
+            "Re-run to resume or pass --allow-partial.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

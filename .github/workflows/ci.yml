@@ -11,6 +11,7 @@ jobs:
     strategy:
       matrix:
         python-version: ["3.12", "3.13"]
+        mcp-spec: ["mcp==2.4.0", "mcp>=2.4.0,<3"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,8 +20,8 @@ jobs:
       - name: Install package and dev dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" "${{ matrix.mcp-spec }}"
       - name: Syntax check scripts
-        run: python -m py_compile scripts/*.py
-      - name: Run offline unit tests
+        run: python -m py_compile scripts/*.py && bash -n scripts/push_to_r2.sh scripts/start_server.sh
+      - name: Run offline unit, security, and eval-contract tests
         run: pytest -v

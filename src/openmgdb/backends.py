@@ -64,12 +64,12 @@ def validate_aa_sequence(seq: str) -> str:
     lines = [l.strip() for l in (seq or "").strip().splitlines() if l.strip()]
     if lines and lines[0].startswith(">"):
         lines = lines[1:]
-    cleaned = "".join(lines).upper().replace(" ", "").replace("\t", "")
+    cleaned = "".join(lines).upper().replace(" ", "").replace("\t", "").rstrip("*")
     if len(cleaned) < 15 or len(cleaned) > 20000:
         raise ValueError("Protein sequence must be between 15 and 20,000 amino acids.")
     if not RE_AA_CLEAN.match(cleaned):
         raise ValueError("Protein sequence contains non-amino-acid characters.")
-    return cleaned.rstrip("*")
+    return cleaned
 
 
 def sanitize_pdb_text(pdb_text: str) -> str:
@@ -95,10 +95,19 @@ class OpenMGDBBackend:
         extra_path = f"{self.s.root / 'bin'}:{self.s.root / '.nix-tools/bin'}"
         self._env["PATH"] = f"{extra_path}:{self._env.get('PATH', '')}"
         self._tls = threading.local()
-        self.db_version = self._load_db_version()
+        self._db_ver_lock = threading.Lock()
+        self._db_version = self._load_db_version()
         self._cath_lock = threading.Lock()
         self._cath_map: Optional[dict[str, str]] = None
         self.heavy_sem = heavy_sem or threading.Semaphore(self.s.max_concurrent_heavy)
+
+    @property
+    def db_version(self) -> str:
+        if self._db_version == "open-mgdb-unbuilt" and self.s.duckdb_path.exists():
+            with self._db_ver_lock:
+                if self._db_version == "open-mgdb-unbuilt" and self.s.duckdb_path.exists():
+                    self._db_version = self._load_db_version()
+        return self._db_version
 
     def _con(self) -> duckdb.DuckDBPyConnection:
         con = getattr(self._tls, "duck", None)
@@ -188,6 +197,10 @@ class OpenMGDBBackend:
             "cath50": self.s.foldseek_cath50_db.exists(),
             "prostt5": self.s.foldseek_prostt5_dir.exists() or (self.s.data_dir / "structures/prostt5_weights").exists(),
         }
+        mmseqs_ready = self.s.mmseqs_proteins_db.exists()
+        mmseqs_reps_ready = self.s.mmseqs_reps_db.exists()
+        contigs_ready = self.s.contigs_bgz.exists()
+        cath_sf_ready = self.s.cath50_superfamilies_path.exists()
         if not self.s.duckdb_path.exists():
             return {
                 "local_core_ready": False,
@@ -195,22 +208,24 @@ class OpenMGDBBackend:
                 "built_utc": "",
                 "stats": {},
                 "structure_dbs": struct_dbs,
-                "mmseqs_ready": self.s.mmseqs_proteins_db.exists(),
-                "mmseqs_reps_ready": self.s.mmseqs_reps_db.exists(),
-                "cath_superfamilies_ready": self.s.cath50_superfamilies_path.exists(),
+                "mmseqs_ready": mmseqs_ready,
+                "mmseqs_reps_ready": mmseqs_reps_ready,
+                "cath_superfamilies_ready": cath_sf_ready,
             }
         con = self._con()
         meta = dict(con.execute("SELECT key, value FROM metadata").fetchall())
         stats = json.loads(meta.get("stats_json", "{}"))
+        cur_ver = meta.get("db_version", self.db_version)
+        local_core_ready = bool(contigs_ready and mmseqs_ready and mmseqs_reps_ready)
         return {
-            "local_core_ready": True,
-            "db_version": meta.get("db_version", self.db_version),
+            "local_core_ready": local_core_ready,
+            "db_version": cur_ver,
             "built_utc": meta.get("built_utc", ""),
             "stats": stats,
             "structure_dbs": struct_dbs,
-            "mmseqs_ready": self.s.mmseqs_proteins_db.exists(),
-            "mmseqs_reps_ready": self.s.mmseqs_reps_db.exists(),
-            "cath_superfamilies_ready": self.s.cath50_superfamilies_path.exists(),
+            "mmseqs_ready": mmseqs_ready,
+            "mmseqs_reps_ready": mmseqs_reps_ready,
+            "cath_superfamilies_ready": cath_sf_ready,
         }
 
     def _resolve_protein_row(self, identifier: str, blind_mode: bool = False) -> Optional[dict[str, Any]]:
@@ -844,7 +859,9 @@ class OpenMGDBBackend:
             if not target_db.exists():
                 raise RuntimeError(f"MMseqs2 target database '{target_db.name}' is not built.")
             max_seqs_cap = max(max_hits * 4, MMSEQS_REPS_MAX_SEQS) if representatives_only else max(max_hits * 2, 100)
-            with self.heavy_sem:
+            if not self.heavy_sem.acquire(timeout=self.s.heavy_wait_timeout_s):
+                raise TimeoutError("Server busy: heavy search concurrency queue timed out; retry shortly.")
+            try:
                 self._run_subproc(
                     [
                         "mmseqs", "easy-search",
@@ -859,6 +876,8 @@ class OpenMGDBBackend:
                     ],
                     timeout_s=120,
                 )
+            finally:
+                self.heavy_sem.release()
 
             raw_hits = []
             if out_tsv.exists():
@@ -1020,7 +1039,9 @@ class OpenMGDBBackend:
                 q_faa.write_text(f">query\n{aa}\n")
 
             all_hits = []
-            with self.heavy_sem:
+            if not self.heavy_sem.acquire(timeout=self.s.heavy_wait_timeout_s):
+                raise TimeoutError("Server busy: heavy structure search concurrency queue timed out; retry shortly.")
+            try:
                 if mode == "pdb_text":
                     self._run_subproc(
                         ["foldseek", "createdb", str(q_pdb), str(q_db), "--threads", str(self.s.search_threads), "-v", "0"],
@@ -1095,6 +1116,8 @@ class OpenMGDBBackend:
                                 if tname == "cath50":
                                     hit_rec["cath_superfamily"] = self._get_cath_map().get(tid)
                                 all_hits.append(hit_rec)
+            finally:
+                self.heavy_sem.release()
 
             # Sort each DB internally by (-bits, evalue), then interleave across DBs when multiple DBs
             # are queried so domain-level DBs (e.g. cath50) are never starved by full-length DBs (e.g. afdb_sp).

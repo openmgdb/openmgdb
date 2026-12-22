@@ -18,7 +18,7 @@ First, the **69.88 GiB Core snapshot on public Cloudflare R2** (`https://data.op
 
 Second, the **license split is enforced in code**. Public biology databases mix Public Domain, CC0, and CC BY 4.0 datasets with ShareAlike (`CC BY-SA 4.0`, like GTDB and ESM Atlas) and custom institutional policies (like DOE JGI). Dropping ShareAlike records into a compiled snapshot creates downstream legal headaches. Instead, `openmgdb` separates its 23 tools into three tiers: the local Core snapshot (Tier 0) and local SQLite cache for live permissive APIs (Tier 1) only ever hold permissive data, while ShareAlike and custom-terms archives (Tier 2) are wired as live pass-through proxies with caching disabled.
 
-Third, the **binaries and guardrails are packaged**. `Dockerfile` and `flake.nix` pin checksum-verified builds of `MMseqs2`, `Foldseek`, `samtools`, `bgzip`, and `zstd` for Linux and macOS. Upstream biological archives also contain arbitrary user-submitted text (study notes, organism fields, PDB headers), so the server recursively sanitizes upstream metadata before handing it to a model, strips PDB inputs to `ATOM`/`HETATM` coordinate lines, never calls `shell=True`, pins outbound HTTP to a hardcoded host allowlist without redirects, limits concurrent heavy search subprocesses, enables Host/Origin DNS-rebinding protection by default, and binds to `127.0.0.1` by default.
+Third, the **binaries and guardrails are packaged**. `Dockerfile` pins checksum-verified upstream release archives for `MMseqs2` (`18-8cc5c`, MIT) and `Foldseek` (`11-b853a93`, GPL-3.0) on Debian slim, and `flake.nix` provides a pinned Nix dev shell for Linux and macOS (note Debian base OS packages remain subject to upstream distro updates). Upstream biological archives also contain arbitrary user-submitted text (study notes, organism fields, PDB headers), so the server runs a uniform recursive sanitizer over Tier 1/2 upstream responses before handing them to a model, strips PDB inputs to `ATOM`/`HETATM` coordinate lines, never calls `shell=True`, pins outbound HTTP to a hardcoded host allowlist without redirects, bounds streamed response sizes and concurrent heavy search subprocesses, enables Host/Origin DNS-rebinding protection across all routes by default, and binds to `127.0.0.1` by default.
 
 ## Tools and license tiers (23 MCP tools)
 
@@ -26,7 +26,7 @@ Third, the **binaries and guardrails are packaged**. `Dockerfile` and `flake.nix
 |---|---|---|---|
 | **0. Local Core** (8) | `search_sequence`, `search_structure`, `get_genomic_neighborhood`, `get_protein_family`, `get_protein_details`, `get_contig_dna`, `explore_clusters`, `get_run_budget` | U.S. Gov PD, CC0, CC BY 4.0, MIT, AFL-3.0 | Frozen R2 snapshot + local SQLite cache |
 | **1. Permissive Live APIs** (11) | `search_hmmer_global` (MGnify30, UniProtKB), `search_ncbi_blast` (`nr`/RefSeq), `search_logan_run` (AWS Logan S3 + local 6-frame `MMseqs2`), `lookup_ensembl`, `lookup_uniprot`, `lookup_interpro`, `search_ena_sra`, `lookup_ncbi`, `search_mgnify`, `search_pride`, `search_literature` | PD, CC0, CC BY 4.0, Apache 2.0, INSDC / NIH Open Data | Cached locally in SQLite (7-day default TTL); not bundled in R2 |
-| **2. ShareAlike / Custom** (4) | `proxy_gtdb`, `proxy_foldseek_remote` (ESM Atlas, AFDB50, BFMD, GMGCL), `proxy_spire`, `proxy_jgi_portal` | CC BY-SA 4.0, DOE JGI Data Policy | Live pass-through only (`cacheable=False` enforced) |
+| **2. ShareAlike / Custom** (4) | `proxy_gtdb`, `proxy_foldseek_remote` (ESM Atlas, AFDB50, BFMD, GMGCL), `proxy_spire`, `proxy_jgi_portal` | CC BY-SA 4.0, DOE JGI Data Policy | Live pass-through only (`cacheable=False`; zero upstream responses cached, Tier 2 request args hashed in telemetry) |
 
 > **No 70 GiB download required to try Tier 1 & 2:** You can start the server immediately without pulling the Core snapshot; `/health` reports `local_core_ready: false` while all 15 live Tier 1 and Tier 2 tools remain callable (note `search_logan_run` still requires local `zstd` and `mmseqs`).
 
@@ -55,8 +55,9 @@ Plan for ~80 GiB of free disk space and 16+ GiB RAM for the full local Core snap
 git clone https://github.com/openmgdb/openmgdb.git
 cd openmgdb
 
-# Create data directory (keeps non-root ownership on Linux)
+# Create data directory owned by your host UID/GID
 mkdir -p openmgdb-data
+export OPENMGDB_UID=$(id -u) OPENMGDB_GID=$(id -g)
 
 # Pull and verify the 69.88 GiB Core snapshot into ./openmgdb-data (resumes if interrupted)
 docker compose --profile setup run --rm pull
@@ -151,10 +152,11 @@ curl http://127.0.0.1:8765/health
 | `OPENMGDB_ROOT` | CWD (if DB/repo present) else `~/src/openmgdb` | Data & index root directory |
 | `OPENMGDB_SEARCH_THREADS` | `16` (`8` in Docker) | Threads per MMseqs2 / Foldseek invocation |
 | `OPENMGDB_MAX_CONCURRENT_HEAVY` | `2` | Semaphore cap on simultaneous MMseqs2 / Foldseek / Logan runs |
+| `OPENMGDB_HEAVY_WAIT_TIMEOUT_S` | `30` | Max seconds a heavy search waits for a semaphore slot before failing fast |
 | `OPENMGDB_TIER1_CACHE_TTL_S` | `604800` (7 days) | Cache TTL in seconds for Tier 1 live APIs (`0` = never expire; locked eval runs never expire) |
 | `OPENMGDB_API_KEY` | unset | Require `Authorization: Bearer <secret>` on all routes except `/health` |
-| `OPENMGDB_ADMIN_TOKEN` | unset | Require `X-Admin-Token: <secret>` on `/stats`, `/runs*`, and `/cache/stats` |
-| `OPENMGDB_STRICT_EVAL_ONLY` | `0` | Reject any `/mcp` call not bound to a pre-registered locked run token |
+| `OPENMGDB_ADMIN_TOKEN` | unset | Require `X-Admin-Token: <secret>` on `/stats`, `/runs*`, and `/cache/stats` (mandatory when `OPENMGDB_STRICT_EVAL_ONLY=1`) |
+| `OPENMGDB_STRICT_EVAL_ONLY` | `0` | Reject any `/mcp` call not bound to a pre-registered locked, token-authenticated run matching current server policy & salt |
 | `OPENMGDB_BLIND_SALT` | `open-mgdb-blind-v1` | HMAC salt for blinded contig/assembly IDs (set a private random secret for real evals) |
 | `OPENMGDB_ALLOWED_HOSTS` | localhost / `127.0.0.1` | Comma-separated extra `Host` values allowed by DNS-rebinding protection (e.g. `mcp.example.com:8765`) |
 | `OPENMGDB_ALLOWED_ORIGINS` | localhost / `127.0.0.1` | Comma-separated extra `Origin` values allowed on HTTP/MCP requests |
@@ -169,7 +171,7 @@ CLI commands (`openmgdb --help`):
 - `openmgdb smoke-test`: run local end-to-end backend smoke checks against the Core snapshot
 - `openmgdb stats [--run-id ID]`: print global or per-run telemetry and cache stats
 - `openmgdb create-run --run-id ID [--locked] [--issue-token] [--ttl-seconds N] ...`: pre-register an eval run
-- `openmgdb clear-cache [--tool NAME]`: purge cached responses from `db/telemetry.sqlite`
+- `openmgdb clear-cache [--tool NAME] [--include-locked]`: purge cached responses from `db/telemetry.sqlite` (preserves locked eval run provenance by default)
 
 ## Running evals
 
@@ -184,7 +186,7 @@ Pass optional per-run HTTP headers to `/mcp` to log traces, enforce budgets, and
 | `X-Eval-Mode` | `local-only` \| `permissive-only` \| `full-coverage` | Restricts which tiers are callable |
 | `X-Eval-Blind` | `0` \| `1` | Redacts organism, product, accession, and date fields; anonymizes IDs; blocks organism/literature APIs |
 | `X-Eval-Budget-Calls` | integer (`0` = unlimited) | Hard call limit (`BUDGET_EXHAUSTED_CALLS`) |
-| `X-Eval-Budget-Compute-Ms` | integer (`0` = unlimited) | Compute cap; cache hits return in ~1 ms while still billing original backend latency |
+| `X-Eval-Budget-Compute-Ms` | integer (`0` = unlimited) | Soft compute cap checked against completed calls; cache hits return in ~1 ms while still billing original backend latency |
 
 REST endpoints for eval harnesses (protected by `X-Admin-Token` when `OPENMGDB_ADMIN_TOKEN` is set):
 
@@ -200,13 +202,13 @@ REST endpoints for eval harnesses (protected by `X-Admin-Token` when `OPENMGDB_A
 
 ```bash
 # Offline unit and security tests (no R2 download or internet access required)
-uv pip install -e ".[dev]"
-pytest -v
+uv pip install --python .venv/bin/python -e ".[dev]"
+.venv/bin/python -m pytest -v
 
 # Live integration tests against a running server with the Core snapshot
-python scripts/test_mcp_http.py http://127.0.0.1:8765
-python scripts/test_tiered_coverage.py http://127.0.0.1:8765
-python scripts/test_openmgdb.py http://127.0.0.1:8765
+.venv/bin/python scripts/test_mcp_http.py http://127.0.0.1:8765
+.venv/bin/python scripts/test_tiered_coverage.py http://127.0.0.1:8765
+.venv/bin/python scripts/test_openmgdb.py http://127.0.0.1:8765
 ```
 
 ## License and attribution

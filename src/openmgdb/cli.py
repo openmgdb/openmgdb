@@ -39,6 +39,17 @@ def cmd_stats(args):
 
 def cmd_create_run(args):
     s = load_settings()
+    run_id = (args.run_id or "").strip()
+    if not run_id or len(run_id) > 100:
+        print("Error: --run-id must be 1..100 characters.", file=sys.stderr)
+        sys.exit(2)
+    if s.strict_eval_only:
+        if not s.admin_token:
+            print("Error: OPENMGDB_STRICT_EVAL_ONLY=1 requires OPENMGDB_ADMIN_TOKEN.", file=sys.stderr)
+            sys.exit(2)
+        if not args.locked or not args.issue_token:
+            print("Error: OPENMGDB_STRICT_EVAL_ONLY=1 requires --locked and --issue-token.", file=sys.stderr)
+            sys.exit(2)
     from .backends import OpenMGDBBackend
     db_v = OpenMGDBBackend(s).db_version
     store = TelemetryCacheStore(s.telemetry_path)
@@ -52,7 +63,7 @@ def cmd_create_run(args):
     blind_salt_fp = hashlib.sha256(s.blind_salt.encode("utf-8")).hexdigest()[:16]
     row, tok = store.create_run(
         RunSpec(
-            run_id=args.run_id,
+            run_id=run_id,
             model=args.model,
             eval_name=args.eval_name,
             eval_mode=args.eval_mode,
@@ -80,8 +91,9 @@ def cmd_create_run(args):
 def cmd_clear_cache(args):
     s = load_settings()
     store = TelemetryCacheStore(s.telemetry_path)
-    deleted = store.clear_cache(tool_name=args.tool)
-    print(json.dumps({"cleared_entries": deleted, "tool": args.tool}))
+    include_locked = bool(getattr(args, "include_locked", False))
+    deleted = store.clear_cache(tool_name=args.tool, include_locked=include_locked)
+    print(json.dumps({"cleared_entries": deleted, "tool": args.tool, "include_locked": include_locked}))
 
 
 def cmd_smoke_test(args):
@@ -172,8 +184,9 @@ def main():
     pcr.add_argument("--metadata", default="{}")
     pcr.set_defaults(func=cmd_create_run)
 
-    pcc = sub.add_parser("clear-cache", help="Clear cached tool responses from telemetry.sqlite")
+    pcc = sub.add_parser("clear-cache", help="Clear cached tool responses from telemetry.sqlite (preserves locked eval provenance by default)")
     pcc.add_argument("--tool", default=None, help="Optional single tool name to clear")
+    pcc.add_argument("--include-locked", action="store_true", help="Also delete cache entries referenced by locked eval runs")
     pcc.set_defaults(func=cmd_clear_cache)
 
     psm = sub.add_parser("smoke-test", help="Run end-to-end backend smoke tests")

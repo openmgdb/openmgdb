@@ -39,9 +39,21 @@ ALLOWLIST = [
 ]
 
 ALLOWLIST_DIRS = [
-    ("db/mmseqs", "RefSeq + EukProt v3 TCS MMseqs2 index (PD / CC BY 4.0)"),
-    ("data/pfam", "Pfam-A.seed + clans (CC0 1.0)"),
-    ("data/structures", "PDB (CC0) + AFDB/Swiss-Prot (CC BY 4.0) + CATH50 (CC BY 4.0) + BFVD (CC BY 4.0) + ProstT5 (MIT)"),
+    (
+        "db/mmseqs",
+        ("proteins_db", "reps_db", "clusters_db"),
+        "RefSeq + EukProt v3 TCS MMseqs2 index (PD / CC BY 4.0)",
+    ),
+    (
+        "data/pfam",
+        ("Pfam-A.", "pfam_a_seed"),
+        "Pfam-A.seed + clans (CC0 1.0)",
+    ),
+    (
+        "data/structures",
+        ("pdb", "afdb_sp", "cath50", "bfvd", "prostt5"),
+        "PDB (CC0) + AFDB/Swiss-Prot (CC BY 4.0) + CATH50 (CC BY 4.0) + BFVD (CC BY 4.0) + ProstT5 (MIT) / ProtT5-XL-U50 base weights (AFL-3.0)",
+    ),
 ]
 
 FORBIDDEN_SUBSTRINGS = ("telemetry", "esmatlas", "esm30", "gtdb", "spire", "jgi", "img_vr", ".env", "secret", "token")
@@ -90,24 +102,41 @@ def main():
         if p.is_symlink():
             raw_target = os.readlink(p)
             target_path = (p.parent / raw_target).resolve() if not os.path.isabs(raw_target) else Path(raw_target).resolve()
-            if not str(target_path).startswith(str(ROOT)):
+            if not target_path.is_relative_to(ROOT):
                 raise RuntimeError(f"Symlink escapes ROOT: {rel} -> {raw_target}")
             rel_target = os.path.relpath(target_path, p.parent)
-            symlinks.append({"link": rel, "target": rel_target})
+            symlinks.append({"link": rel, "target": rel_target, "_resolved_rel": target_path.relative_to(ROOT).as_posix()})
         elif p.is_file():
             file_queue.append((rel, lic))
 
     for rel, lic in ALLOWLIST:
         p = ROOT / rel
-        if p.exists() or p.is_symlink():
-            consider(p, lic)
+        if not (p.exists() or p.is_symlink()):
+            raise RuntimeError(f"SAFETY ABORT: required Core artifact missing: {rel}")
+        consider(p, lic)
 
-    for drel, lic in ALLOWLIST_DIRS:
+    for drel, allowed_prefixes, lic in ALLOWLIST_DIRS:
         d = ROOT / drel
-        if d.exists():
-            for p in sorted(d.rglob("*")):
-                if p.is_symlink() or p.is_file():
-                    consider(p, lic)
+        if not d.exists():
+            raise RuntimeError(f"SAFETY ABORT: required Core directory missing: {drel}")
+        matched_any = False
+        for p in sorted(d.rglob("*")):
+            if p.is_symlink() or p.is_file():
+                rel_in_dir = p.relative_to(d).as_posix()
+                if not rel_in_dir.startswith(allowed_prefixes):
+                    raise RuntimeError(
+                        f"SAFETY ABORT: unexpected unprovenanced file in {drel}: {rel_in_dir}"
+                    )
+                consider(p, lic)
+                matched_any = True
+        if not matched_any:
+            raise RuntimeError(f"SAFETY ABORT: required Core directory has no allowlisted artifacts: {drel}")
+
+    packaged_files = {rel for rel, _ in file_queue}
+    for sym in symlinks:
+        t_rel = sym.pop("_resolved_rel")
+        if t_rel not in packaged_files:
+            raise RuntimeError(f"SAFETY ABORT: symlink {sym['link']} targets non-packaged path {t_rel}")
 
     print(f"Hashing {len(file_queue)} strictly permissive files across 16 workers...", flush=True)
     if "--fast" in sys.argv:
@@ -132,6 +161,7 @@ def main():
             "CC0 1.0 (Pfam, PDB)",
             "CC BY 4.0 (EukProt v3 TCS, AFDB/Swiss-Prot, CATH50, BFVD, derived indexes)",
             "MIT (ProstT5, openmgdb software)",
+            "AFL-3.0 (ProtT5-XL-U50 base weights)",
         ],
         "contains_by_sa": False,
         "contains_non_commercial": False,

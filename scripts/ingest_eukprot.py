@@ -7,6 +7,7 @@ cluster representatives against Pfam-A.seed, rebuilds open_mgdb.duckdb + MMseqs2
 """
 from __future__ import annotations
 
+import argparse
 import collections
 import concurrent.futures as cf
 import csv
@@ -98,6 +99,14 @@ def parse_eukprot_fasta(path: Path) -> dict:
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Ingest EukProt v3 TCS proteomes into openmgdb.")
+    ap.add_argument(
+        "--delete-raw-fastas",
+        action="store_true",
+        help="Delete data/eukprot/fastas ONLY after all DB and MMseqs2 index builds succeed (preserved by default).",
+    )
+    args = ap.parse_args()
+
     t_start = time.time()
     duck_path = DB_DIR / "open_mgdb.duckdb"
     if not duck_path.exists():
@@ -450,11 +459,10 @@ def main():
     print(f"[STEP 6] Rebuilt open_mgdb.duckdb in {time.time()-t0:.1f}s! Version: {db_version}", flush=True)
     print(json.dumps(stats, indent=2), flush=True)
 
-    # Clean up staging & raw EukProt extracted FASTAs (already stored in DuckDB + proteins.faa!)
+    # Clean up staging directory created by this run
     shutil.rmtree(TMP_DIR, ignore_errors=True)
-    shutil.rmtree(DATA / "eukprot/fastas", ignore_errors=True)
 
-    # Rebuild MMseqs2 prefilter index if >40 GB free
+    # Rebuild MMseqs2 prefilter index if >35 GB free
     free_gb = shutil.disk_usage(str(DB_DIR)).free / (1024**3)
     print(f"[DISK] Free space on /: {free_gb:.1f} GiB", flush=True)
     if free_gb > 35.0:
@@ -467,6 +475,16 @@ def main():
             run_cmd(["mmseqs", "createindex", str(repdb), str(reps_tmp), "--threads", str(THREADS), "-s", "5.7", "-v", "2"], "mmseqs createindex reps_db")
             shutil.rmtree(reps_tmp, ignore_errors=True)
         shutil.rmtree(idx_tmp, ignore_errors=True)
+    else:
+        raise RuntimeError(
+            f"Insufficient free disk space ({free_gb:.1f} GiB <= 35.0 GiB) to build required MMseqs2 prefilter indexes."
+        )
+
+    if args.delete_raw_fastas:
+        print(f"[CLEANUP] Removing raw EukProt FASTAs at {euk_root} (--delete-raw-fastas)...", flush=True)
+        shutil.rmtree(euk_root, ignore_errors=True)
+    else:
+        print(f"[INFO] Preserved raw EukProt FASTAs at {euk_root} (pass --delete-raw-fastas to remove).", flush=True)
 
     print(f"[DONE] EukProt v3 TCS ingestion complete in {(time.time()-t_start)/60:.1f} min!", flush=True)
 

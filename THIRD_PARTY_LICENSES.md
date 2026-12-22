@@ -108,3 +108,14 @@ All CC BY 4.0 materials are provided **as is**, without warranty of any kind, ex
 - **wwPDB / RCSB Protein Data Bank (`data/structures/pdb*`)** — **CC0 1.0 Universal** (https://creativecommons.org/publicdomain/zero/1.0/), https://www.wwpdb.org/.
 - **Pfam-A (`data/pfam/*`)** — **CC0 1.0 Universal** (https://creativecommons.org/publicdomain/zero/1.0/), EMBL-EBI / InterPro (https://www.ebi.ac.uk/interpro/).
 - **NCBI RefSeq Genomes, Viral Bulk, CDS & NCBI Taxonomy (`db/contigs.fna.bgz`, `db/cds.fna.bgz`, `db/proteins.faa`, `*_taxonomy`)** — **U.S. Government Work (Public Domain in the United States)**, National Library of Medicine / NCBI (https://www.ncbi.nlm.nih.gov/refseq/).
+
+---
+
+## 5. External Native CLI Dependencies (Invoked at Runtime; Bundled Only in Container Builds)
+
+The `openmgdb` source repository and R2 Core snapshot do **not** vendor compiled search binaries. When building or distributing container images from `Dockerfile`, the following pinned native tools are installed and invoked as external CLI subprocesses:
+
+- **MMseqs2 (`18-8cc5c`)** — **MIT License** (https://github.com/soedinglab/MMseqs2/blob/18-8cc5c/LICENSE.md; source: https://github.com/soedinglab/MMseqs2/releases/tag/18-8cc5c).
+- **Foldseek (`11-b853a93`)** — **GNU General Public License v3.0 (GPL-3.0)** (https://github.com/steineggerlab/foldseek/blob/11-b853a93/LICENSE.md; corresponding upstream source: https://github.com/steineggerlab/foldseek/releases/tag/11-b853a93). If you redistribute built Docker images containing Foldseek, comply with GPL-3.0 Sections 4–6 (including license notice and corresponding source availability for the pinned Foldseek release).
+- **samtools / htslib (`bgzip`)** — **MIT / Expat License** (Debian package / https://github.com/samtools/samtools).
+- **zstd** — **BSD-3-Clause / GPL-2.0 dual license** (Debian package / https://github.com/facebook/zstd).

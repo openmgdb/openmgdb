@@ -23,6 +23,14 @@ DB_VERSION="$(jq -r .latest_version "$LATEST_JSON")"
 MANIFEST="$ROOT/dist/r2_core/r2-core-manifest-${DB_VERSION}.json"
 FILES_TXT="$ROOT/dist/r2_core/files-${DB_VERSION}.txt"
 
+# Refuse to publish unhashed (--fast) or malformed manifests
+BAD_HASHES="$(jq '[.files[] | select((.sha256 // "") | test("^[0-9a-f]{64}$") | not)] | length' "$MANIFEST")"
+TOTAL_FILES="$(jq '.files | length' "$MANIFEST")"
+if [ "$TOTAL_FILES" -le 0 ] || [ "$BAD_HASHES" -ne 0 ]; then
+  echo "ERROR: Refusing to publish $MANIFEST (total_files=$TOTAL_FILES, invalid_sha256=$BAD_HASHES). Re-run package_r2.py without --fast." >&2
+  exit 1
+fi
+
 echo "=== Syncing openmgdb Core (${DB_VERSION}) -> r2:${BUCKET}/core/${DB_VERSION}/ ==="
 rclone copy \
   --files-from "$FILES_TXT" \

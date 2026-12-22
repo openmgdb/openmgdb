@@ -31,6 +31,7 @@ class Settings:
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
     max_concurrent_heavy: int = 2
+    heavy_wait_timeout_s: float = 30.0
     tier1_cache_ttl_s: int = 604800
 
 
@@ -61,6 +62,7 @@ def load_settings() -> Settings:
     tmp_dir = root / "tmp/runtime"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     max_heavy = max(1, min(16, int(env("MAX_CONCURRENT_HEAVY", "2") or "2")))
+    heavy_wait = max(1.0, min(300.0, float(env("HEAVY_WAIT_TIMEOUT_S", "30") or "30")))
     tier1_ttl = max(0, int(env("TIER1_CACHE_TTL_S", "604800") or "604800"))
     return Settings(
         root=root,
@@ -87,5 +89,6 @@ def load_settings() -> Settings:
         allowed_hosts=_parse_csv_env("ALLOWED_HOSTS"),
         allowed_origins=_parse_csv_env("ALLOWED_ORIGINS"),
         max_concurrent_heavy=max_heavy,
+        heavy_wait_timeout_s=heavy_wait,
         tier1_cache_ttl_s=tier1_ttl,
     )

@@ -11,6 +11,7 @@ Builds:
 """
 from __future__ import annotations
 
+import argparse
 import collections
 import concurrent.futures as cf
 import csv
@@ -576,6 +577,10 @@ def compute_dn_ds_chunk(args):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Build openmgdb local Core indexes and DuckDB from downloaded RefSeq genomes.")
+    ap.add_argument("--allow-partial", action="store_true", help="Allow skipping missing genomes, viral bulk, Pfam-A, or k-mer indexes.")
+    args = ap.parse_args()
+
     t_start = time.time()
     manifest = json.loads((DATA / "manifest.json").read_text())
     cohort = manifest["genomes"]
@@ -583,14 +588,19 @@ def main():
     print(f"[STEP 1] Parsing {len(cohort)} cellular genomes across {min(32, THREADS)} workers...", flush=True)
     t0 = time.time()
     bundles = []
-    skipped = 0
+    skipped = []
     with cf.ProcessPoolExecutor(max_workers=min(32, THREADS)) as ex:
         for res in ex.map(parse_one_genome, cohort):
             if "skipped" in res:
-                skipped += 1
+                skipped.append(res["skipped"])
             else:
                 bundles.append(res["bundle"])
-    print(f"[STEP 1] Parsed {len(bundles)} genomes (skipped {skipped}) in {time.time()-t0:.1f}s", flush=True)
+    print(f"[STEP 1] Parsed {len(bundles)} genomes (skipped {len(skipped)}) in {time.time()-t0:.1f}s", flush=True)
+    if skipped and not args.allow_partial:
+        raise RuntimeError(
+            f"Missing mandatory genome files for {len(skipped)} assembly/assemblies (e.g. {skipped[:5]}). "
+            "Re-run select_and_download.py or pass --allow-partial."
+        )
 
     print("[STEP 2] Writing unified contigs, CDS, proteins, and TSV staging tables...", flush=True)
     t0 = time.time()
@@ -654,6 +664,8 @@ def main():
         viral_gbff = DATA / "genomes/viral/viral.1.genomic.gbff.gz"
         if viral_gbff.exists():
             mgp_id = parse_viral_gbff(viral_gbff, cfh, pfh, cdsfh, gw, cw, pw, mgp_id)
+        elif not args.allow_partial:
+            raise FileNotFoundError(f"Mandatory viral RefSeq archive missing: {viral_gbff}")
 
     print(f"[STEP 2] Total proteins written: {mgp_id:,} ({time.time()-t0:.1f}s)", flush=True)
     shutil.rmtree(TMP_DIR / "parsed", ignore_errors=True)
@@ -699,6 +711,8 @@ def main():
     pfam_tmp = TMP_DIR / "mm_pfam"
     pfam_tmp.mkdir(exist_ok=True)
     pfam_db = DATA / "pfam/pfam_a_seed"
+    if not pfam_db.exists() and not args.allow_partial:
+        raise FileNotFoundError(f"Mandatory Pfam-A MMseqs2 profile DB missing: {pfam_db}")
     if pfam_db.exists():
         run_cmd([
             "mmseqs", "search", str(repdb), str(pfam_db), str(pfam_res), str(pfam_tmp),
@@ -976,7 +990,11 @@ def main():
             shutil.rmtree(reps_tmp, ignore_errors=True)
         shutil.rmtree(idx_tmp, ignore_errors=True)
     else:
-        print("[STEP 8] Skipping full MMseqs2 k-mer index to preserve disk headroom.", flush=True)
+        if not args.allow_partial:
+            raise RuntimeError(
+                f"Insufficient free disk space ({free_gb:.1f} GiB <= 45.0 GiB) to build required MMseqs2 k-mer prefilter indexes."
+            )
+        print("[STEP 8] Skipping full MMseqs2 k-mer index to preserve disk headroom (--allow-partial).", flush=True)
 
     print(f"[DONE] Entire openmgdb build finished in {(time.time()-t_start)/60:.1f} min!", flush=True)
 

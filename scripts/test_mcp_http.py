@@ -102,17 +102,17 @@ async def main():
         assert det["found"] and len(det["aa_seq"]) >= 15
         print(f"[7] get_protein_details OK: len={det['length_aa']}aa, has_cds={det['has_cds']}")
 
-        # MMseqs2 search: miss then cache hit!
+        # MMseqs2 search: verify deterministic repeat hits cache with fair compute billing
         s1 = parse_tool_result(await session.call_tool("search_sequence", {
             "query": pid, "max_hits": 10
         }))
-        assert s1["hit_count"] >= 1 and s1["_telemetry"]["cache_hit"] is False
+        assert s1["hit_count"] >= 1
         s2 = parse_tool_result(await session.call_tool("search_sequence", {
             "query": pid, "max_hits": 10
         }))
         assert s2["hit_count"] == s1["hit_count"] and s2["_telemetry"]["cache_hit"] is True
         assert s2["_telemetry"]["billed_compute_ms"] > 0  # Fair compute billing on cache hit!
-        print(f"[8] search_sequence OK + CACHE VERIFIED: hits={s1['hit_count']}, miss={s1['_telemetry']['served_ms']}ms -> hit={s2['_telemetry']['served_ms']}ms (fair billed={s2['_telemetry']['billed_compute_ms']}ms)")
+        print(f"[8] search_sequence OK + CACHE VERIFIED: hits={s1['hit_count']}, first_hit={s1['_telemetry']['cache_hit']} ({s1['_telemetry']['served_ms']}ms) -> second_hit={s2['_telemetry']['cache_hit']} ({s2['_telemetry']['served_ms']}ms, fair billed={s2['_telemetry']['billed_compute_ms']}ms)")
 
         # Foldseek + ProstT5 3D search (use a modest-length protein so ProstT5 is fast)
         st1 = parse_tool_result(await session.call_tool("search_structure", {

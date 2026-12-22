@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import logging
 import os
 import re
 import shutil
@@ -26,7 +28,7 @@ UPSTREAM_HOSTS = {
     "pride": ("https://www.ebi.ac.uk/pride/ws/archive/v2", 0.4),
     "europepmc": ("https://www.ebi.ac.uk/europepmc/webservices/rest", 0.4),
     "ebi_hmmer": ("https://www.ebi.ac.uk/Tools/hmmer/api/v1", 1.0),
-    "ncbi_blast": ("https://blast.ncbi.nlm.nih.gov", 3.0),
+    "ncbi_blast": ("https://blast.ncbi.nlm.nih.gov", 10.0),
     "ensembl": ("https://rest.ensembl.org", 0.25),
     "logan": ("https://logan-pub.s3.amazonaws.com", 0.5),
     "rcsb": ("https://files.rcsb.org", 0.3),
@@ -39,8 +41,60 @@ UPSTREAM_HOSTS = {
 
 RE_SRA_ACC = re.compile(r"^[SED]RR\d{5,12}$")
 RE_SPECIES = re.compile(r"^[a-z][a-z0-9_]{2,60}$")
+RE_SECRET_PARAM = re.compile(r"(?i)((?:api[_-]?key|token|authorization)\s*[=:]\s*(?:bearer\s+)?)([^\s&'\"<>]+)")
 MAX_RESP_BYTES = 2_500_000
-MAX_LOGAN_ZST_BYTES = 180_000_000  # 180 MB compressed cap (~700 MB DNA)
+MAX_LOGAN_ZST_BYTES = 180_000_000  # 180 MB compressed cap
+MAX_LOGAN_FASTA_BYTES = 800_000_000  # 800 MB decompressed DNA cap
+MIN_LOGAN_FREE_BYTES = 1_500_000_000  # 1.5 GB free disk requirement
+
+
+def redact_secrets(text: str) -> str:
+    """Strip secret query parameters or bearer tokens before logging or returning errors."""
+    return RE_SECRET_PARAM.sub(r"\1[REDACTED]", text or "")
+
+
+class _SecretRedactingFilter(logging.Filter):
+    """Ensure credential-bearing URLs or headers are never emitted by HTTP client loggers."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            redacted = redact_secrets(msg)
+            if redacted != msg:
+                record.msg = redacted
+                record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+_REDACT_FILTER = _SecretRedactingFilter()
+for _lname in ("httpx", "httpcore", "httpx2", "httpcore2", "openmgdb"):
+    _lg = logging.getLogger(_lname)
+    if _REDACT_FILTER not in _lg.filters:
+        _lg.addFilter(_REDACT_FILTER)
+
+
+def sanitize_proxy_response(obj: Any, *, key_name: str = "", depth: int = 0) -> Any:
+    """Final recursive sanitization pass over all upstream proxy responses."""
+    if depth > 8:
+        return "[truncated]"
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        limit = 4500 if key_name in ("sequence", "dna_snippet") else 500
+        return sanitize_text(obj, max_len=limit)
+    if isinstance(obj, list):
+        return [sanitize_proxy_response(x, key_name=key_name, depth=depth + 1) for x in obj[:100]]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for idx, (k, v) in enumerate(obj.items()):
+            if idx >= 80:
+                break
+            clean_k = sanitize_text(k, 80)
+            out[clean_k] = sanitize_proxy_response(v, key_name=clean_k, depth=depth + 1)
+        return out
+    return sanitize_text(str(obj), max_len=300)
 
 
 def sanitize_query_str(q: str, field: str = "query", max_len: int = 200) -> str:
@@ -81,18 +135,20 @@ class LiveProxyClient:
         tmp_dir: Optional[Path] = None,
         search_threads: int = 16,
         heavy_sem: Optional[threading.Semaphore] = None,
+        heavy_timeout_s: float = 30.0,
     ):
         self._locks = {k: threading.Lock() for k in UPSTREAM_HOSTS}
         self._last_ts = {k: 0.0 for k in UPSTREAM_HOSTS}
-        self._ncbi_key = os.environ.get("NCBI_API_KEY") or None
-        self._jgi_token = os.environ.get("JGI_API_TOKEN") or None
-        self._ebi_email = env("EMAIL", "openmgdb-eval@example.org")
+        self._ncbi_key = (os.environ.get("NCBI_API_KEY") or "").strip() or None
+        self._jgi_token = (os.environ.get("JGI_API_TOKEN") or "").strip() or None
+        self._ebi_email = (env("EMAIL") or "").strip() or "openmgdb-eval@example.org"
         self._ua = f"openmgdb/{__version__} (polite open-science/eval client)"
         self._root = root or _default_root()
         self._tmp_dir = tmp_dir or (self._root / "tmp/runtime")
         self._tmp_dir.mkdir(parents=True, exist_ok=True)
         self._threads = search_threads
         self._heavy_sem = heavy_sem or threading.Semaphore(2)
+        self._heavy_timeout_s = max(1.0, float(heavy_timeout_s))
         self._env = os.environ.copy()
         self._env["PATH"] = f"{self._root / 'bin'}:{self._root / '.nix-tools/bin'}:{self._env.get('PATH', '')}"
 
@@ -100,10 +156,36 @@ class LiveProxyClient:
         _, min_interval = UPSTREAM_HOSTS[host_key]
         with self._locks[host_key]:
             now = time.monotonic()
-            wait = min_interval - (now - self._last_ts[host_key])
-            if wait > 0:
-                time.sleep(wait)
-            self._last_ts[host_key] = time.monotonic()
+            scheduled = max(now, self._last_ts[host_key] + min_interval)
+            self._last_ts[host_key] = scheduled
+            wait = scheduled - now
+        if wait > 0:
+            time.sleep(wait)
+
+    def _stream_bytes(
+        self,
+        client: httpx.Client,
+        method: str,
+        url: str,
+        *,
+        host_key: str,
+        max_bytes: int,
+        **kwargs: Any,
+    ) -> bytes:
+        try:
+            with client.stream(method, url, **kwargs) as r:
+                if r.status_code >= 400:
+                    raise RuntimeError(f"Upstream {host_key} returned HTTP {r.status_code}.")
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in r.iter_bytes(chunk_size=65536):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeError(f"Upstream {host_key} response exceeded {max_bytes} byte safety cap.")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Upstream {host_key} request failed ({type(exc).__name__}).") from None
 
     def _get_json(self, host_key: str, path: str, params: Optional[dict[str, Any]] = None, timeout: float = 20.0, extra_headers: Optional[dict[str, str]] = None) -> Any:
         self._throttle(host_key)
@@ -115,11 +197,8 @@ class LiveProxyClient:
         if extra_headers:
             headers.update(extra_headers)
         with httpx.Client(timeout=timeout, follow_redirects=False, headers=headers) as client:
-            r = client.get(url, params=params)
-            if len(r.content) > MAX_RESP_BYTES:
-                raise RuntimeError(f"Upstream {host_key} response exceeded {MAX_RESP_BYTES} byte safety cap.")
-            r.raise_for_status()
-            return r.json()
+            raw = self._stream_bytes(client, "GET", url, host_key=host_key, max_bytes=MAX_RESP_BYTES, params=params)
+            return json.loads(raw.decode("utf-8", errors="replace"))
 
     def _get_text(self, host_key: str, path: str, timeout: float = 20.0, max_bytes: int = MAX_RESP_BYTES * 3) -> str:
         self._throttle(host_key)
@@ -129,16 +208,8 @@ class LiveProxyClient:
         url = base + path
         headers = {"User-Agent": self._ua}
         with httpx.Client(timeout=timeout, follow_redirects=False, headers=headers) as client:
-            with client.stream("GET", url) as r:
-                r.raise_for_status()
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in r.iter_bytes(chunk_size=65536):
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise RuntimeError(f"Upstream {host_key} response exceeded {max_bytes} byte safety cap.")
-                    chunks.append(chunk)
-                return b"".join(chunks).decode("utf-8", errors="replace")
+            raw = self._stream_bytes(client, "GET", url, host_key=host_key, max_bytes=max_bytes)
+            return raw.decode("utf-8", errors="replace")
 
     # =========================================================================
     # TIER 1: PERMISSIVE LIVE APIs (PD / CC0 / CC BY 4.0 / Apache 2.0) -> CACHEABLE
@@ -161,19 +232,30 @@ class LiveProxyClient:
         base, _ = UPSTREAM_HOSTS["ebi_hmmer"]
         headers = {"User-Agent": self._ua, "Accept": "application/json", "Content-Type": "application/json"}
         with httpx.Client(timeout=30.0, follow_redirects=False, headers=headers) as client:
-            r = client.post(f"{base}/search/phmmer", json={"database": database, "input": f">query\n{aa}\n"})
-            r.raise_for_status()
-            job_id = validate_safe_id(str(r.json().get("id", "")), "hmmer_job_id")
+            raw_sub = self._stream_bytes(
+                client,
+                "POST",
+                f"{base}/search/phmmer",
+                host_key="ebi_hmmer",
+                max_bytes=MAX_RESP_BYTES,
+                json={"database": database, "input": f">query\n{aa}\n"},
+            )
+            job_id = validate_safe_id(str(json.loads(raw_sub.decode("utf-8", errors="replace")).get("id", "")), "hmmer_job_id")
 
             deadline = time.monotonic() + 75.0
             data = None
             while time.monotonic() < deadline:
                 time.sleep(2.0)
-                sr = client.get(f"{base}/result/{job_id}", params={"with_architecture": "false"})
-                if len(sr.content) > MAX_RESP_BYTES * 3:
-                    raise RuntimeError("EBI HMMER response exceeded safety cap.")
-                sr.raise_for_status()
-                body = sr.json()
+                self._throttle("ebi_hmmer")
+                raw_res = self._stream_bytes(
+                    client,
+                    "GET",
+                    f"{base}/result/{job_id}",
+                    host_key="ebi_hmmer",
+                    max_bytes=MAX_RESP_BYTES * 3,
+                    params={"with_architecture": "false"},
+                )
+                body = json.loads(raw_res.decode("utf-8", errors="replace"))
                 status = str(body.get("status", "")).upper()
                 if status in ("SUCCESS", "DONE", "FINISHED") or body.get("result") is not None:
                     data = body.get("result") or {}
@@ -229,42 +311,51 @@ class LiveProxyClient:
         evalue = max(1e-300, min(10.0, float(evalue)))
         wait_s = max(0, min(60, int(wait_s)))
 
-        self._throttle("ncbi_blast")
         base, _ = UPSTREAM_HOSTS["ncbi_blast"]
         with httpx.Client(timeout=30.0, follow_redirects=False, headers={"User-Agent": self._ua}) as client:
+            fresh_submit = False
             if rid:
                 req_id = validate_safe_id(rid, "rid")
             else:
                 if not sequence:
                     raise ValueError("Provide either 'sequence' (or protein_id) or an existing 'rid' to poll.")
                 aa = validate_aa_sequence(sequence)
-                r = client.post(
+                self._throttle("ncbi_blast")
+                raw_put = self._stream_bytes(
+                    client,
+                    "POST",
                     f"{base}/Blast.cgi",
+                    host_key="ncbi_blast",
+                    max_bytes=MAX_RESP_BYTES,
                     data={
                         "CMD": "Put", "PROGRAM": "blastp", "DATABASE": database,
                         "QUERY": f">query\n{aa}\n", "EXPECT": str(evalue),
                         "HITLIST_SIZE": str(max_hits), "TOOL": "openmgdb", "EMAIL": self._ebi_email,
                     },
                 )
-                r.raise_for_status()
-                m_rid = re.search(r"RID = ([A-Za-z0-9_-]+)", r.text)
+                m_rid = re.search(r"RID = ([A-Za-z0-9_-]+)", raw_put.decode("utf-8", errors="replace"))
                 if not m_rid:
                     raise RuntimeError("NCBI QBLAST did not return a request ID (RID).")
                 req_id = m_rid.group(1)
+                fresh_submit = True
 
-            deadline = time.monotonic() + wait_s
+            # Respect NCBI QBLAST developer guidelines: >=10s between contacts and >=60s between polls of the same RID.
             ready = False
-            while True:
-                sr = client.get(f"{base}/Blast.cgi", params={"CMD": "Get", "FORMAT_OBJECT": "SearchInfo", "RID": req_id})
-                sr.raise_for_status()
-                if "Status=READY" in sr.text:
+            if not fresh_submit or wait_s >= 10:
+                self._throttle("ncbi_blast")
+                raw_st = self._stream_bytes(
+                    client,
+                    "GET",
+                    f"{base}/Blast.cgi",
+                    host_key="ncbi_blast",
+                    max_bytes=MAX_RESP_BYTES,
+                    params={"CMD": "Get", "FORMAT_OBJECT": "SearchInfo", "RID": req_id},
+                )
+                st_txt = raw_st.decode("utf-8", errors="replace")
+                if "Status=READY" in st_txt:
                     ready = True
-                    break
-                if "Status=FAILED" in sr.text or "Status=UNKNOWN" in sr.text:
+                elif "Status=FAILED" in st_txt or "Status=UNKNOWN" in st_txt:
                     raise RuntimeError(f"NCBI QBLAST job {req_id} failed or expired.")
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(4.0)
 
             if not ready:
                 return {
@@ -273,18 +364,20 @@ class LiveProxyClient:
                     "database": database,
                     "returned": 0,
                     "hits": [],
-                    "note": f"NCBI QBLAST job {req_id} is still queued on NCBI servers. Call search_ncbi_blast(rid='{req_id}') again in ~30-60s.",
+                    "note": f"NCBI QBLAST job {req_id} is still queued on NCBI servers. Call search_ncbi_blast(rid='{req_id}') again in ~60s.",
                 }
 
-            jr = client.get(
+            self._throttle("ncbi_blast")
+            raw_json = self._stream_bytes(
+                client,
+                "GET",
                 f"{base}/Blast.cgi",
+                host_key="ncbi_blast",
+                max_bytes=MAX_RESP_BYTES * 3,
                 params={"CMD": "Get", "FORMAT_OBJECT": "Alignment", "FORMAT_TYPE": "JSON2_S", "RID": req_id},
                 timeout=45.0,
             )
-            if len(jr.content) > MAX_RESP_BYTES * 3:
-                raise RuntimeError("NCBI QBLAST JSON response exceeded safety cap.")
-            jr.raise_for_status()
-            data = jr.json()
+            data = json.loads(raw_json.decode("utf-8", errors="replace"))
 
         reports = data.get("BlastOutput2") or []
         search_obj = (((reports[0].get("report") or {}).get("results") or {}).get("search") or {}) if reports else {}
@@ -422,43 +515,81 @@ class LiveProxyClient:
         base, _ = UPSTREAM_HOSTS["logan"]
         url = base + rel_path
 
+        if not self._heavy_sem.acquire(timeout=self._heavy_timeout_s):
+            raise TimeoutError("Server busy: heavy search concurrency queue timed out; retry shortly.")
         work = Path(tempfile.mkdtemp(prefix="logan_", dir=self._tmp_dir))
         try:
+            if shutil.disk_usage(str(self._tmp_dir)).free < MIN_LOGAN_FREE_BYTES:
+                raise RuntimeError("Insufficient free temporary disk space for Logan contig processing.")
             zst_path = work / f"{acc}.fa.zst"
             fa_path = work / f"{acc}.fa"
 
             # HEAD check size first
             with httpx.Client(timeout=30.0, follow_redirects=False, headers={"User-Agent": self._ua}) as client:
-                hr = client.head(url)
-                if hr.status_code == 404:
-                    return {"found": False, "sra_accession": acc, "error": f"No Logan {assembly_type} found for {acc}."}
-                hr.raise_for_status()
-                cl = int(hr.headers.get("content-length", "0") or 0)
-                if cl > MAX_LOGAN_ZST_BYTES:
-                    return {
-                        "found": True,
-                        "sra_accession": acc,
-                        "error": f"Logan {assembly_type} archive for {acc} is {cl/1e6:.1f} MB compressed (exceeds {MAX_LOGAN_ZST_BYTES/1e6:.0f} MB on-demand safety cap).",
-                        "compressed_bytes": cl,
-                    }
-                with client.stream("GET", url, timeout=90.0) as sr:
-                    sr.raise_for_status()
-                    dl = 0
-                    with zst_path.open("wb") as fout:
-                        for chunk in sr.iter_bytes(chunk_size=1024 * 1024):
-                            dl += len(chunk)
-                            if dl > MAX_LOGAN_ZST_BYTES:
-                                raise RuntimeError("Logan download exceeded byte cap.")
-                            fout.write(chunk)
+                try:
+                    hr = client.head(url)
+                    if hr.status_code == 404:
+                        return {"found": False, "sra_accession": acc, "error": f"No Logan {assembly_type} found for {acc}."}
+                    if hr.status_code >= 400:
+                        raise RuntimeError(f"Upstream logan returned HTTP {hr.status_code}.")
+                    cl = int(hr.headers.get("content-length", "0") or 0)
+                    if cl > MAX_LOGAN_ZST_BYTES:
+                        return {
+                            "found": True,
+                            "sra_accession": acc,
+                            "error": f"Logan {assembly_type} archive for {acc} is {cl/1e6:.1f} MB compressed (exceeds {MAX_LOGAN_ZST_BYTES/1e6:.0f} MB on-demand safety cap).",
+                            "compressed_bytes": cl,
+                        }
+                    with client.stream("GET", url, timeout=90.0) as sr:
+                        if sr.status_code >= 400:
+                            raise RuntimeError(f"Upstream logan returned HTTP {sr.status_code}.")
+                        dl = 0
+                        with zst_path.open("wb") as fout:
+                            for chunk in sr.iter_bytes(chunk_size=1024 * 1024):
+                                dl += len(chunk)
+                                if dl > MAX_LOGAN_ZST_BYTES:
+                                    raise RuntimeError("Logan download exceeded byte cap.")
+                                fout.write(chunk)
+                except httpx.HTTPError as exc:
+                    raise RuntimeError(f"Upstream logan request failed ({type(exc).__name__}).") from None
 
-            # Decompress via zstd & optional 6-frame MMseqs2 under heavy concurrency cap
-            with self._heavy_sem:
-                subprocess.run(
-                    ["zstd", "-d", "-q", "-f", str(zst_path), "-o", str(fa_path)],
-                    shell=False, env=self._env, timeout=60, check=True,
-                )
+            # Bounded streaming decompression (protects against zstd bombs / disk exhaustion)
+            proc = subprocess.Popen(
+                ["zstd", "-d", "-q", "-c", str(zst_path)],
+                shell=False,
+                env=self._env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            decomp_bytes = 0
+            decomp_deadline = time.monotonic() + 90.0
+            try:
+                assert proc.stdout is not None
+                with fa_path.open("wb") as fout:
+                    while True:
+                        if time.monotonic() > decomp_deadline:
+                            proc.kill()
+                            raise TimeoutError("Logan zstd decompression timed out.")
+                        buf = proc.stdout.read(1024 * 1024)
+                        if not buf:
+                            break
+                        decomp_bytes += len(buf)
+                        if decomp_bytes > MAX_LOGAN_FASTA_BYTES:
+                            proc.kill()
+                            raise RuntimeError(
+                                f"Logan decompressed archive exceeded {MAX_LOGAN_FASTA_BYTES // 1_000_000} MB safety cap."
+                            )
+                        fout.write(buf)
+                rc = proc.wait(timeout=15)
+                if rc != 0:
+                    raise RuntimeError(f"zstd decompression failed (exit {rc}).")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
                 zst_path.unlink(missing_ok=True)
 
+            if True:
                 # Fast contig summary stats
                 lengths = []
                 top_contigs = []
@@ -585,6 +716,7 @@ class LiveProxyClient:
 
             return out
         finally:
+            self._heavy_sem.release()
             shutil.rmtree(work, ignore_errors=True)
 
     def lookup_uniprot(self, query: str, mode: str = "auto", limit: int = 10) -> dict[str, Any]:
@@ -803,7 +935,8 @@ class LiveProxyClient:
         res_list = ((data.get("resultList") or {}).get("result") or [])[:limit]
         papers = []
         for r in res_list:
-            papers.append({
+            is_oa = str(r.get("isOpenAccess") or "").upper() == "Y"
+            paper: dict[str, Any] = {
                 "id": r.get("id"),
                 "source": r.get("source"),
                 "pmid": r.get("pmid"),
@@ -814,9 +947,12 @@ class LiveProxyClient:
                 "journal": sanitize_text((r.get("journalInfo") or {}).get("journal", {}).get("title") or r.get("bookOrReportDetails", {}).get("publisher"), 120),
                 "pub_year": r.get("pubYear"),
                 "first_publication_date": r.get("firstPublicationDate"),
-                "abstract": sanitize_text(r.get("abstractText"), 500),
+                "abstract": sanitize_text(r.get("abstractText"), 500) if is_oa else None,
                 "is_open_access": r.get("isOpenAccess"),
-            })
+            }
+            if not is_oa:
+                paper["abstract_omitted"] = "non_open_access_metadata_only"
+            papers.append(paper)
         return {"hit_count": int(data.get("hitCount", 0)), "returned": len(papers), "papers": papers}
 
     # =========================================================================
@@ -875,9 +1011,15 @@ class LiveProxyClient:
         self._throttle("foldseek_remote")
         base, _ = UPSTREAM_HOSTS["foldseek_remote"]
         with httpx.Client(timeout=30.0, follow_redirects=False, headers={"User-Agent": self._ua}) as client:
-            r = client.post(f"{base}/ticket", data={"q": payload_q, "mode": mode, "database[]": dbs})
-            r.raise_for_status()
-            ticket = r.json()
+            raw_t = self._stream_bytes(
+                client,
+                "POST",
+                f"{base}/ticket",
+                host_key="foldseek_remote",
+                max_bytes=MAX_RESP_BYTES,
+                data={"q": payload_q, "mode": mode, "database[]": dbs},
+            )
+            ticket = json.loads(raw_t.decode("utf-8", errors="replace"))
             tid = validate_safe_id(str(ticket.get("id", "")), "ticket_id")
 
             status = ticket.get("status", "")
@@ -886,17 +1028,27 @@ class LiveProxyClient:
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"Remote Foldseek ticket {tid} still {status} after 60s.")
                 time.sleep(2.0)
-                sr = client.get(f"{base}/ticket/{tid}")
-                sr.raise_for_status()
-                status = sr.json().get("status", "")
+                self._throttle("foldseek_remote")
+                raw_st = self._stream_bytes(
+                    client,
+                    "GET",
+                    f"{base}/ticket/{tid}",
+                    host_key="foldseek_remote",
+                    max_bytes=MAX_RESP_BYTES,
+                )
+                status = json.loads(raw_st.decode("utf-8", errors="replace")).get("status", "")
             if status != "COMPLETE":
                 raise RuntimeError(f"Remote Foldseek ticket {tid} ended with status={status}")
 
-            res = client.get(f"{base}/result/{tid}/0")
-            if len(res.content) > MAX_RESP_BYTES * 3:
-                raise RuntimeError("Remote Foldseek result exceeded size cap.")
-            res.raise_for_status()
-            data = res.json()
+            self._throttle("foldseek_remote")
+            raw_res = self._stream_bytes(
+                client,
+                "GET",
+                f"{base}/result/{tid}/0",
+                host_key="foldseek_remote",
+                max_bytes=MAX_RESP_BYTES * 3,
+            )
+            data = json.loads(raw_res.decode("utf-8", errors="replace"))
 
         merged = []
         for block in (data.get("results") or []):

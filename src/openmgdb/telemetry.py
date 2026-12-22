@@ -60,9 +60,9 @@ def hash_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
-def verify_token(raw_token: str, stored_hash: str) -> bool:
+def verify_token(raw_token: str, stored_hash: str, *, require_token: bool = False) -> bool:
     if not stored_hash:
-        return True
+        return not require_token
     if not raw_token:
         return False
     return hmac.compare_digest(hash_token(raw_token), stored_hash)
@@ -89,11 +89,11 @@ def make_cache_key(
 class TelemetryCacheStore:
     """Thread-safe SQLite WAL store for deterministic tool caching, call telemetry, and atomic hard budgets."""
 
-    def __init__(self, sqlite_path: Path):
+    def __init__(self, sqlite_path: Path, *, recover_pending: bool = False):
         self.path = sqlite_path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._init_schema()
+        self._init_schema(recover_pending=recover_pending)
 
     def _connect(self) -> sqlite3.Connection:
         con = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False, isolation_level=None)
@@ -108,7 +108,7 @@ class TelemetryCacheStore:
         if col not in existing:
             con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
-    def _init_schema(self) -> None:
+    def _init_schema(self, *, recover_pending: bool = False) -> None:
         with self._lock:
             con = self._connect()
             try:
@@ -183,8 +183,9 @@ class TelemetryCacheStore:
                 self._ensure_column(con, "tool_calls", "db_version", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "eval_mode", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "blind_mode", "INTEGER NOT NULL DEFAULT 0")
-                # Release any pending slots left behind by an unclean process crash
-                con.execute("UPDATE tool_calls SET status = 'aborted', error_code = 'SERVER_RESTART' WHERE status = 'pending'")
+                # Only release stale pending slots on explicit server startup, never on CLI/secondary store reads
+                if recover_pending:
+                    con.execute("UPDATE tool_calls SET status = 'aborted', error_code = 'SERVER_RESTART' WHERE status = 'pending'")
             finally:
                 con.close()
 
@@ -429,9 +430,12 @@ class TelemetryCacheStore:
                             "run_id": run_id,
                             "calls_used": calls_used,
                             "budget_max_calls": max_calls,
-                            "compute_ms_used": round(compute_used, 2),
                             "budget_max_compute_ms": max_compute,
                         }
+                        if not blind_mode:
+                            details["compute_ms_used"] = round(compute_used, 2)
+                        elif max_compute > 0:
+                            details["compute_ms_used"] = round(compute_used / 100.0) * 100.0
                         con.execute(
                             """
                             INSERT INTO tool_calls
@@ -510,12 +514,12 @@ class TelemetryCacheStore:
             con = self._connect()
             try:
                 con.execute("BEGIN IMMEDIATE")
-                con.execute(
+                cur = con.execute(
                     """
                     UPDATE tool_calls
                     SET cache_hit = ?, backend_ms = ?, served_ms = ?, billed_compute_ms = ?,
                         result_bytes = ?, result_count = ?, status = ?, error_code = ?
-                    WHERE id = ?
+                    WHERE id = ? AND status = 'pending'
                     """,
                     (
                         1 if cache_hit else 0,
@@ -529,6 +533,9 @@ class TelemetryCacheStore:
                         int(call_id),
                     ),
                 )
+                if cur.rowcount != 1:
+                    con.execute("ROLLBACK")
+                    raise RuntimeError(f"Call reservation {call_id} is no longer pending.")
                 row = con.execute(
                     """
                     SELECT COUNT(*) AS c, COALESCE(SUM(billed_compute_ms), 0.0) AS ms
@@ -626,15 +633,36 @@ class TelemetryCacheStore:
             finally:
                 con.close()
 
-    def clear_cache(self, tool_name: Optional[str] = None) -> int:
+    def clear_cache(self, tool_name: Optional[str] = None, *, include_locked: bool = False) -> int:
         with self._lock:
             con = self._connect()
             try:
-                if tool_name:
+                con.execute("BEGIN IMMEDIATE")
+                locked_guard = (
+                    ""
+                    if include_locked
+                    else "cache_key NOT IN ("
+                    "SELECT DISTINCT tc.cache_key FROM tool_calls tc "
+                    "JOIN eval_runs r ON tc.run_id = r.run_id "
+                    "WHERE r.locked = 1 AND tc.cache_key != '')"
+                )
+                if tool_name and locked_guard:
+                    cur = con.execute(f"DELETE FROM cache WHERE tool_name = ? AND {locked_guard}", (tool_name,))
+                elif tool_name:
                     cur = con.execute("DELETE FROM cache WHERE tool_name = ?", (tool_name,))
+                elif locked_guard:
+                    cur = con.execute(f"DELETE FROM cache WHERE {locked_guard}")
                 else:
                     cur = con.execute("DELETE FROM cache")
-                return int(cur.rowcount or 0)
+                deleted = int(cur.rowcount or 0)
+                con.execute("COMMIT")
+                return deleted
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
             finally:
                 con.close()
 
@@ -651,9 +679,21 @@ class TelemetryCacheStore:
         with self._lock:
             con = self._connect()
             try:
-                con.execute(
+                con.execute("BEGIN IMMEDIATE")
+                # Never overwrite cache evidence already referenced by a locked eval run
+                locked_ref = con.execute(
                     """
-                    INSERT OR REPLACE INTO cache
+                    SELECT 1 FROM tool_calls tc
+                    JOIN eval_runs r ON tc.run_id = r.run_id
+                    WHERE r.locked = 1 AND tc.cache_key = ?
+                    LIMIT 1
+                    """,
+                    (cache_key,),
+                ).fetchone()
+                stmt = "INSERT OR IGNORE" if locked_ref is not None else "INSERT OR REPLACE"
+                con.execute(
+                    f"""
+                    {stmt} INTO cache
                     (cache_key, db_version, tool_name, args_json, response_json, original_backend_ms, created_at_utc, hit_count)
                     VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hit_count FROM cache WHERE cache_key = ?), 0))
                     """,
@@ -668,6 +708,13 @@ class TelemetryCacheStore:
                         cache_key,
                     ),
                 )
+                con.execute("COMMIT")
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
             finally:
                 con.close()
 
