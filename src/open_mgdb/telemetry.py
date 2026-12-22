@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 
-CACHE_SCHEMA_VERSION = 3
+CACHE_SCHEMA_VERSION = 4
 
 
 @dataclass
@@ -179,7 +179,7 @@ class TelemetryCacheStore:
     ) -> tuple[dict[str, Any], Optional[str]]:
         """Register a run explicitly. Refuses to overwrite an existing locked run."""
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        raw_token = secrets.token_urlsafe(24) if issue_token else None
+        raw_token = secrets.token_hex(24) if issue_token else None
         tok_hash = hash_token(raw_token) if raw_token else ""
         with self._lock:
             con = self._connect()

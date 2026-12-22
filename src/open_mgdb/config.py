@@ -21,6 +21,7 @@ class Settings:
     foldseek_bfvd_db: Path
     foldseek_cath50_db: Path
     foldseek_prostt5_dir: Path
+    cath50_superfamilies_path: Path
     search_threads: int
     blind_salt: str
     api_key: str | None
@@ -49,6 +50,7 @@ def load_settings() -> Settings:
         foldseek_bfvd_db=data_dir / "structures/bfvd",
         foldseek_cath50_db=data_dir / "structures/cath50",
         foldseek_prostt5_dir=data_dir / "structures/prostt5",
+        cath50_superfamilies_path=data_dir / "cath/cath50_superfamilies.tsv.gz",
         search_threads=int(os.environ.get("OPEN_MGDB_SEARCH_THREADS", "16")),
         blind_salt=os.environ.get("OPEN_MGDB_BLIND_SALT", "open-mgdb-blind-v1"),
         api_key=os.environ.get("OPEN_MGDB_API_KEY") or None,

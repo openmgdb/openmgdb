@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ RE_AA_CLEAN = re.compile(r"^[ACDEFGHIKLMNPQRSTVWYXBZJUO*]+$")
 RE_PDB_ID = re.compile(r"^[0-9][A-Za-z0-9]{3}(_[A-Za-z0-9]{1,4})?$")
 RE_UNIPROT_ID = re.compile(r"^[OPQ][0-9][A-Z0-9]{3}[0-9]$|^[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}$")
 RE_CTRL = re.compile(r"[\x00-\x1f\x7f]+")
+FOLDSEEK_MAX_SEQS = 200
 
 
 def sanitize_text(val: Any, max_len: int = 240) -> str:
@@ -81,6 +83,8 @@ class OpenMGDBBackend:
         self._env["PATH"] = f"{extra_path}:{self._env.get('PATH', '')}"
         self._tls = threading.local()
         self.db_version = self._load_db_version()
+        self._cath_lock = threading.Lock()
+        self._cath_map: Optional[dict[str, str]] = None
 
     def _con(self) -> duckdb.DuckDBPyConnection:
         con = getattr(self._tls, "duck", None)
@@ -95,6 +99,46 @@ class OpenMGDBBackend:
             return "open-mgdb-unbuilt"
         row = self._con().execute("SELECT value FROM metadata WHERE key = 'db_version'").fetchone()
         return row[0] if row else "open-mgdb-v0.1"
+
+
+    def _get_cath_map(self) -> dict[str, str]:
+        if self._cath_map is not None:
+            return self._cath_map
+        with self._cath_lock:
+            if self._cath_map is not None:
+                return self._cath_map
+            cmap: dict[str, str] = {}
+            p = self.s.cath50_superfamilies_path
+            if p.exists():
+                with gzip.open(p, "rt", encoding="utf-8") as f:
+                    for line in f:
+                        parts = line.rstrip("\n").split("\t")
+                        if len(parts) == 2:
+                            cmap[parts[0]] = parts[1]
+            self._cath_map = cmap
+            return cmap
+
+    def _fetch_contig_span(
+        self,
+        contig_id: str,
+        start: int,
+        end: int,
+        contig_len: int,
+        is_circular: bool = False,
+    ) -> str:
+        """Fetch 1-based inclusive genomic span, supporting origin wrap-around on circular contigs."""
+        s = max(1, int(start))
+        e = int(end)
+        c_len = int(contig_len)
+        if is_circular and e > c_len:
+            wrap_end = min(c_len, e - c_len)
+            p1 = self._fetch_faidx_seq(self.s.contigs_bgz, f"{contig_id}:{s}-{c_len}")
+            p2 = self._fetch_faidx_seq(self.s.contigs_bgz, f"{contig_id}:1-{wrap_end}") if wrap_end >= 1 else ""
+            return p1 + p2
+        e = min(c_len, e)
+        if e < s:
+            return ""
+        return self._fetch_faidx_seq(self.s.contigs_bgz, f"{contig_id}:{s}-{e}")
 
     def _anon_id(self, prefix: str, raw: str) -> str:
         digest = hmac.new(
@@ -339,18 +383,22 @@ class OpenMGDBBackend:
 
         if include_dna and neighbors and contig_row and self.s.contigs_bgz.exists():
             c_len = int(contig_row[2])
+            is_circ = bool(contig_row[4])
+            raw_max_end = max(n["end_pos"] for n in neighbors) + dna_flank_bp
+            max_allowed_end = (c_len * 2) if (is_circ and raw_max_end > c_len) else c_len
             win_start = max(1, min(n["start_pos"] for n in neighbors) - dna_flank_bp)
-            win_end = min(c_len, max(n["end_pos"] for n in neighbors) + dna_flank_bp)
+            win_end = min(max_allowed_end, raw_max_end)
             if win_end - win_start + 1 > 64000:
                 # Center 64kb around query gene
                 mid = (int(rec["start_pos"]) + int(rec["end_pos"])) // 2
                 win_start = max(1, mid - 32000)
-                win_end = min(c_len, win_start + 63999)
-            dna = self._fetch_faidx_seq(self.s.contigs_bgz, f"{rec['contig_id']}:{win_start}-{win_end}")
+                win_end = min(max_allowed_end, win_start + 63999)
+            dna = self._fetch_contig_span(rec["contig_id"], win_start, win_end, c_len, is_circ)
             out["dna_window"] = {
                 "start": win_start,
                 "end": win_end,
                 "length_bp": len(dna),
+                "wraps_origin": bool(is_circ and win_end > c_len),
                 "sequence": dna,
             }
 
@@ -937,7 +985,7 @@ class OpenMGDBBackend:
                         "foldseek", "search", str(q_db), str(tpath), str(res_db), str(t_tmp),
                         "--threads", str(self.s.search_threads),
                         "-e", str(evalue),
-                        "--max-seqs", str(max(max_hits * 2, 100)),
+                        "--max-seqs", str(max(max_hits * 2, FOLDSEEK_MAX_SEQS)),
                         "-a",
                         "-v", "0",
                     ],
@@ -966,7 +1014,7 @@ class OpenMGDBBackend:
                             if len(parts) < min_cols:
                                 continue
                             tid = sanitize_text(parts[0], 100)
-                            all_hits.append({
+                            hit_rec: dict[str, Any] = {
                                 "target_db": tname,
                                 "target_id": tid,
                                 "fident": round(float(parts[1]), 4),
@@ -981,7 +1029,10 @@ class OpenMGDBBackend:
                                 "bits": float(parts[10]),
                                 "prob": round(float(parts[11]), 4) if has_ca else None,
                                 "alntmscore": round(float(parts[12]), 4) if has_ca else None,
-                            })
+                            }
+                            if tname == "cath50":
+                                hit_rec["cath_superfamily"] = self._get_cath_map().get(tid)
+                            all_hits.append(hit_rec)
 
             # Sort each DB internally by (-bits, evalue), then interleave across DBs when multiple DBs
             # are queried so domain-level DBs (e.g. cath50) are never starved by full-length DBs (e.g. afdb_sp).
