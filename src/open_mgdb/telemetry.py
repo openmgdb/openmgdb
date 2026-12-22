@@ -323,6 +323,19 @@ class TelemetryCacheStore:
             finally:
                 con.close()
 
+    def get_run_error_count(self, run_id: str) -> int:
+        with self._lock:
+            con = self._connect()
+            try:
+                row = con.execute(
+                    "SELECT COUNT(*) FROM tool_calls WHERE run_id = ? AND status IN ('error', 'blocked') "
+                    "AND COALESCE(error_code, '') NOT IN ('RUN_TOKEN_INVALID', 'RUN_NOT_REGISTERED', 'RUN_CLOSED', 'RUN_EXPIRED')",
+                    (run_id,),
+                ).fetchone()
+                return int(row[0] or 0) if row else 0
+            finally:
+                con.close()
+
     def get_run_usage(self, run_id: str) -> tuple[int, float]:
         with self._lock:
             con = self._connect()
