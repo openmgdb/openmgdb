@@ -89,9 +89,16 @@ def make_cache_key(
 class TelemetryCacheStore:
     """Thread-safe SQLite WAL store for deterministic tool caching, call telemetry, and atomic hard budgets."""
 
-    def __init__(self, sqlite_path: Path, *, recover_pending: bool = False):
+    def __init__(
+        self,
+        sqlite_path: Path,
+        *,
+        recover_pending: bool = False,
+        max_cache_bytes: int = 0,
+    ):
         self.path = sqlite_path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_cache_bytes = max(0, int(max_cache_bytes))
         self._lock = threading.Lock()
         self._init_schema(recover_pending=recover_pending)
 
@@ -183,6 +190,15 @@ class TelemetryCacheStore:
                 self._ensure_column(con, "tool_calls", "db_version", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "eval_mode", "TEXT NOT NULL DEFAULT ''")
                 self._ensure_column(con, "tool_calls", "blind_mode", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(con, "cache", "payload_bytes", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(con, "cache", "last_accessed_utc", "TEXT NOT NULL DEFAULT ''")
+                con.execute(
+                    "UPDATE cache SET payload_bytes = LENGTH(CAST(response_json AS BLOB)) WHERE payload_bytes = 0"
+                )
+                con.execute(
+                    "UPDATE cache SET last_accessed_utc = created_at_utc WHERE last_accessed_utc = ''"
+                )
+                con.execute("CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache(last_accessed_utc)")
                 # Only release stale pending slots on explicit server startup, never on CLI/secondary store reads
                 if recover_pending:
                     con.execute("UPDATE tool_calls SET status = 'aborted', error_code = 'SERVER_RESTART' WHERE status = 'pending'")
@@ -628,7 +644,11 @@ class TelemetryCacheStore:
                             return None
                     except ValueError:
                         return None
-                con.execute("UPDATE cache SET hit_count = hit_count + 1 WHERE cache_key = ?", (cache_key,))
+                now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                con.execute(
+                    "UPDATE cache SET hit_count = hit_count + 1, last_accessed_utc = ? WHERE cache_key = ?",
+                    (now, cache_key),
+                )
                 return json.loads(row["response_json"]), float(row["original_backend_ms"])
             finally:
                 con.close()
@@ -666,6 +686,39 @@ class TelemetryCacheStore:
             finally:
                 con.close()
 
+    def _evict_lru_locked(self, con: sqlite3.Connection, *, protect_key: str) -> int:
+        """Evict least-recently-used unlocked cache rows until total payload_bytes <= max_cache_bytes."""
+        if self.max_cache_bytes <= 0:
+            return 0
+        tot_row = con.execute("SELECT COALESCE(SUM(payload_bytes), 0) FROM cache").fetchone()
+        total_bytes = int(tot_row[0] or 0) if tot_row else 0
+        if total_bytes <= self.max_cache_bytes:
+            return 0
+
+        candidates = con.execute(
+            """
+            SELECT c.cache_key, c.payload_bytes
+            FROM cache c
+            WHERE c.cache_key != ?
+              AND c.cache_key NOT IN (
+                  SELECT DISTINCT tc.cache_key
+                  FROM tool_calls tc
+                  JOIN eval_runs r ON tc.run_id = r.run_id
+                  WHERE r.locked = 1 AND tc.cache_key != ''
+              )
+            ORDER BY c.last_accessed_utc ASC, c.created_at_utc ASC
+            """,
+            (protect_key,),
+        ).fetchall()
+        evicted = 0
+        for row in candidates:
+            if total_bytes <= self.max_cache_bytes:
+                break
+            con.execute("DELETE FROM cache WHERE cache_key = ?", (row["cache_key"],))
+            total_bytes -= int(row["payload_bytes"] or 0)
+            evicted += 1
+        return evicted
+
     def cache_put(
         self,
         cache_key: str,
@@ -676,6 +729,8 @@ class TelemetryCacheStore:
         backend_ms: float,
     ) -> None:
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        resp_str = json.dumps(response, ensure_ascii=True)
+        resp_bytes = len(resp_str.encode("utf-8"))
         with self._lock:
             con = self._connect()
             try:
@@ -694,20 +749,24 @@ class TelemetryCacheStore:
                 con.execute(
                     f"""
                     {stmt} INTO cache
-                    (cache_key, db_version, tool_name, args_json, response_json, original_backend_ms, created_at_utc, hit_count)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hit_count FROM cache WHERE cache_key = ?), 0))
+                    (cache_key, db_version, tool_name, args_json, response_json, original_backend_ms,
+                     created_at_utc, hit_count, payload_bytes, last_accessed_utc)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT hit_count FROM cache WHERE cache_key = ?), 0), ?, ?)
                     """,
                     (
                         cache_key,
                         db_version,
                         tool_name,
                         canonical_json(args),
-                        json.dumps(response, ensure_ascii=True),
+                        resp_str,
                         float(backend_ms),
                         now,
                         cache_key,
+                        resp_bytes,
+                        now,
                     ),
                 )
+                self._evict_lru_locked(con, protect_key=cache_key)
                 con.execute("COMMIT")
             except Exception:
                 try:
@@ -808,10 +867,11 @@ class TelemetryCacheStore:
                     SELECT
                         COUNT(*) AS entries,
                         COALESCE(SUM(hit_count), 0) AS total_hits,
-                        COALESCE(SUM(LENGTH(response_json)), 0) AS payload_bytes
+                        COALESCE(SUM(payload_bytes), 0) AS payload_bytes
                     FROM cache
                     """
                 ).fetchone())
+                cache_s["max_bytes"] = self.max_cache_bytes
                 calls_s = dict(con.execute(
                     """
                     SELECT

@@ -72,7 +72,11 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         heavy_sem=backend.heavy_sem,
         heavy_timeout_s=s.heavy_wait_timeout_s,
     )
-    store = TelemetryCacheStore(s.telemetry_path, recover_pending=True)
+    store = TelemetryCacheStore(
+        s.telemetry_path,
+        recover_pending=True,
+        max_cache_bytes=s.cache_max_bytes,
+    )
     started_at = time.time()
     blind_salt_fp = hashlib.sha256(s.blind_salt.encode("utf-8")).hexdigest()[:16]
 
@@ -170,6 +174,27 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
                 return res[k]
         return 1 if res.get("found", True) else 0
 
+    def _has_local_structure_db(target_db: str, query: str) -> bool:
+        db_map = {
+            "pdb": backend.s.foldseek_pdb_db,
+            "afdb_sp": backend.s.foldseek_afdb_sp_db,
+            "cath50": backend.s.foldseek_cath50_db,
+            "bfvd": backend.s.foldseek_bfvd_db,
+        }
+        fast_set = {"pdb", "afdb_sp", "cath50"}
+        if target_db not in ("fast", "all", "pdb", "afdb_sp", "cath50", "bfvd"):
+            return True  # let backend raise clean ValueError
+        has_db = any(
+            v.exists()
+            for k, v in db_map.items()
+            if target_db == "all" or (target_db == "fast" and k in fast_set) or target_db == k
+        )
+        if not has_db:
+            return False
+        if "ATOM  " in (query or ""):
+            return True
+        return backend._find_prostt5_model() is not None
+
     def _dispatch(
         ctx: Optional[Context],
         tool_name: str,
@@ -182,6 +207,10 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         billable: bool = True,
         cacheable: bool = True,
         allow_in_blind: bool = True,
+        local_available: bool = True,
+        fallback_fn: Optional[Callable[[], dict[str, Any]]] = None,
+        fallback_source_label: Optional[str] = None,
+        fallback_license_label: Optional[str] = None,
     ) -> dict[str, Any]:
         # Hard architectural invariant: Tier 2 (BY-SA / custom terms) is NEVER cacheable
         if tier == "tier2_passthrough":
@@ -191,7 +220,22 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         run_row, blind_mode, eval_mode, auth_err = _extract_run(ctx)
         run_id = run_row["run_id"]
         model = run_row["model"]
-        cache_key = make_cache_key(backend.db_version, tool_name, args, blind_mode, blind_salt_fp if blind_mode else "")
+
+        # Automatic zero-download proxy fallback for Tier 0 tools when local files are absent
+        # (never activates in local-only or blind_mode=1 to keep frozen/blinded evals fail-closed).
+        use_fallback = bool(
+            tier == "tier0_local_permissive"
+            and not local_available
+            and fallback_fn is not None
+            and eval_mode != "local-only"
+            and not blind_mode
+        )
+        eff_tier = "tier1_permissive_live" if use_fallback else tier
+        eff_source = (fallback_source_label or source_label) if use_fallback else source_label
+        eff_license = (fallback_license_label or license_label) if use_fallback else license_label
+        eff_fn = (lambda _b: fallback_fn()) if use_fallback else fn
+        cache_db_ver = f"{backend.db_version}:proxy_fallback" if use_fallback else backend.db_version
+        cache_key = make_cache_key(cache_db_ver, tool_name, args, blind_mode, blind_salt_fp if blind_mode else "")
 
         if auth_err:
             if auth_err == "RUN_NOT_REGISTERED":
@@ -208,18 +252,18 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
 
         logged_args = (
             {"redacted_tier2_args_sha256": hashlib.sha256(canonical_json(args).encode("utf-8")).hexdigest()[:16]}
-            if tier == "tier2_passthrough"
+            if eff_tier == "tier2_passthrough"
             else args
         )
 
         blocked_reason = None
         blocked_code = None
-        if eval_mode == "local-only" and tier != "tier0_local_permissive":
+        if eval_mode == "local-only" and eff_tier != "tier0_local_permissive":
             blocked_code = "MODE_RESTRICTED"
-            blocked_reason = f"Tool '{tool_name}' ({tier}) is disabled in eval_mode=local-only."
-        elif eval_mode == "permissive-only" and tier == "tier2_passthrough":
+            blocked_reason = f"Tool '{tool_name}' ({eff_tier}) is disabled in eval_mode=local-only."
+        elif eval_mode == "permissive-only" and eff_tier == "tier2_passthrough":
             blocked_code = "LICENSE_TIER_RESTRICTED"
-            blocked_reason = f"Tool '{tool_name}' ({license_label}) is disabled in eval_mode=permissive-only."
+            blocked_reason = f"Tool '{tool_name}' ({eff_license}) is disabled in eval_mode=permissive-only."
         elif blind_mode and not allow_in_blind:
             blocked_code = "BLIND_MODE_RESTRICTED"
             blocked_reason = f"Tool '{tool_name}' is disabled in blind_mode=1 to prevent organism/literature leakage."
@@ -258,7 +302,7 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
         try:
             cache_max_age = (
                 s.tier1_cache_ttl_s
-                if (tier == "tier1_permissive_live" and not run_row.get("locked"))
+                if (eff_tier == "tier1_permissive_live" and not run_row.get("locked"))
                 else 0
             )
             cached = store.cache_get(cache_key, max_age_s=cache_max_age) if cacheable else None
@@ -269,13 +313,13 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
                 billed_ms = orig_ms if billable else 0.0
             else:
                 bt0 = time.perf_counter()
-                result = fn(blind_mode)
-                if tier != "tier0_local_permissive":
+                result = eff_fn(blind_mode)
+                if eff_tier != "tier0_local_permissive":
                     result = sanitize_proxy_response(result)
                 backend_ms = (time.perf_counter() - bt0) * 1000.0
                 billed_ms = backend_ms if billable else 0.0
                 if cacheable and result.get("status") != "PENDING":
-                    store.cache_put(cache_key, backend.db_version, tool_name, args, result, backend_ms)
+                    store.cache_put(cache_key, cache_db_ver, tool_name, args, result, backend_ms)
 
             served_ms = (time.perf_counter() - t0) * 1000.0
             res_bytes = len(json.dumps(result, ensure_ascii=True).encode("utf-8"))
@@ -286,13 +330,23 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
             )
             max_calls = int(run_row["budget_max_calls"])
             max_compute = float(run_row["budget_max_compute_ms"])
+            exec_mode = (
+                "live_proxy_fallback"
+                if use_fallback
+                else (
+                    "local_core"
+                    if eff_tier == "tier0_local_permissive"
+                    else ("live_api" if eff_tier == "tier1_permissive_live" else "live_passthrough")
+                )
+            )
             out = dict(result)
             out["_provenance"] = {
-                "source": source_label,
-                "tier": tier,
-                "license": license_label,
+                "source": eff_source,
+                "tier": eff_tier,
+                "execution_mode": exec_mode,
+                "license": eff_license,
                 "cached_locally": cacheable,
-                "redistributable_in_core_r2": tier == "tier0_local_permissive",
+                "redistributable_in_core_r2": eff_tier == "tier0_local_permissive",
             }
             tele_obj: dict[str, Any] = {
                 "run_id": run_id,
@@ -343,45 +397,95 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
 
     @mcp.tool()
     def search_sequence(query: str, max_hits: int = 25, min_seq_id: float = 0.0, evalue: float = 1e-3, sensitivity: float = 5.7, representatives_only: bool = False, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local/Cached] Fast MMseqs2 search across openmgdb local core (all 7.2M proteins, or 5.0M cluster representatives when representatives_only=True)."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Fast local MMseqs2 search across openmgdb core (7.2M proteins / 5.0M reps), automatically falling back to EMBL-EBI HMMER (UniProtKB) when the local MMseqs2 index is not downloaded."""
         args = {"query": query.strip(), "max_hits": max_hits, "min_seq_id": min_seq_id, "evalue": evalue, "sensitivity": sensitivity, "representatives_only": bool(representatives_only)}
-        return _dispatch(ctx, "search_sequence", args, lambda b: backend.search_sequence(**args, blind_mode=b),
-                         source_label="openmgdb local MMseqs2 (NCBI RefSeq + EukProt v3 TCS + Pfam-A)", license_label="U.S. Gov PD / CC0 / CC BY 4.0")
+        target_db = backend.s.mmseqs_reps_db if representatives_only else backend.s.mmseqs_proteins_db
+        local_ok = backend.s.duckdb_path.exists() and target_db.exists()
+        return _dispatch(
+            ctx, "search_sequence", args, lambda b: backend.search_sequence(**args, blind_mode=b),
+            source_label="openmgdb local MMseqs2 (NCBI RefSeq + EukProt v3 TCS + Pfam-A)",
+            license_label="U.S. Gov PD / CC0 / CC BY 4.0",
+            local_available=local_ok,
+            fallback_fn=lambda: proxies.proxy_search_sequence(query=args["query"], max_hits=max_hits, evalue=evalue),
+            fallback_source_label="EMBL-EBI HMMER v1 (uniprot; live proxy fallback)",
+            fallback_license_label="CC BY 4.0 / CC0 (EMBL-EBI Open)",
+        )
 
     @mcp.tool()
     def search_structure(query: str, query_type: str = "auto", target_db: str = "fast", max_hits: int = 25, evalue: float = 1e-3, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local/Cached] Local Foldseek + ProstT5 3D search over PDB (CC0), AFDB/Swiss-Prot (CC BY 4.0), CATH50 (CC BY 4.0), and BFVD (CC BY 4.0). target_db: 'fast' (pdb+afdb_sp+cath50), 'all' (+bfvd), or single DB."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Local Foldseek + ProstT5 3D search over PDB/AFDB-SP/CATH50/BFVD, automatically falling back to remote Foldseek (permissive DBs only: pdb100/afdb_swissprot/cath50/bfvd_v3) when local structure DBs are not downloaded."""
         args = {"query": query.strip(), "query_type": query_type, "target_db": target_db, "max_hits": max_hits, "evalue": evalue}
-        return _dispatch(ctx, "search_structure", args, lambda b: backend.search_structure(**args, blind_mode=b),
-                         source_label="openmgdb local Foldseek (PDB + AFDB/Swiss-Prot + CATH50 + BFVD + ProstT5)", license_label="CC0 / CC BY 4.0 / MIT")
+        local_ok = _has_local_structure_db(target_db, args["query"])
+        return _dispatch(
+            ctx, "search_structure", args, lambda b: backend.search_structure(**args, blind_mode=b),
+            source_label="openmgdb local Foldseek (PDB + AFDB/Swiss-Prot + CATH50 + BFVD + ProstT5)",
+            license_label="CC0 / CC BY 4.0 / MIT",
+            local_available=local_ok,
+            fallback_fn=lambda: proxies.proxy_search_structure(query=args["query"], target_db=target_db, max_hits=max_hits),
+            fallback_source_label="Foldseek Web Server (permissive DBs only: PDB/AFDB-SP/CATH50/BFVD; live proxy fallback)",
+            fallback_license_label="CC0 / CC BY 4.0",
+        )
 
     @mcp.tool()
     def get_genomic_neighborhood(protein_id: str, window_genes: int = 10, include_dna: bool = False, dna_flank_bp: int = 0, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local/Cached] Inspect flanking genes, intergenic spacing, Pfam/cluster stats, and optional raw DNA (<=64 kb)."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Inspect flanking genes, intergenic spacing, and optional raw DNA (<=64 kb). Uses local DuckDB+faidx when present, or NCBI IPG+nuccore live proxy fallback otherwise."""
         args = {"protein_id": protein_id.strip(), "window_genes": window_genes, "include_dna": include_dna, "dna_flank_bp": dna_flank_bp}
-        return _dispatch(ctx, "get_genomic_neighborhood", args, lambda b: backend.get_genomic_neighborhood(**args, blind_mode=b),
-                         source_label="openmgdb local DuckDB + faidx (NCBI RefSeq + Pfam-A)", license_label="U.S. Gov PD / CC0")
+        local_ok = backend.s.duckdb_path.exists() and (not include_dna or backend.s.contigs_bgz.exists())
+        return _dispatch(
+            ctx, "get_genomic_neighborhood", args, lambda b: backend.get_genomic_neighborhood(**args, blind_mode=b),
+            source_label="openmgdb local DuckDB + faidx (NCBI RefSeq + Pfam-A)",
+            license_label="U.S. Gov PD / CC0",
+            local_available=local_ok,
+            fallback_fn=lambda: proxies.proxy_get_genomic_neighborhood(**args),
+            fallback_source_label="NCBI Entrez IPG + nuccore efetch (live proxy fallback)",
+            fallback_license_label="U.S. Gov Public Domain",
+        )
 
     @mcp.tool()
     def get_protein_family(cluster_or_protein_id: str, max_members: int = 20, include_sequences: bool = False, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local/Cached] Inspect a protein cluster: size, cross-domain spread, Pfam domains, Nei-Gojobori dN/dS, and diverse members."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Inspect a protein cluster/family. Uses local DuckDB clusters when present, or UniProt UniRef50 / InterPro live proxy fallback otherwise."""
         args = {"cluster_or_protein_id": cluster_or_protein_id.strip(), "max_members": max_members, "include_sequences": include_sequences}
-        return _dispatch(ctx, "get_protein_family", args, lambda b: backend.get_protein_family(**args, blind_mode=b),
-                         source_label="openmgdb local DuckDB clusters (RefSeq + EukProt v3 TCS + Pfam-A)", license_label="U.S. Gov PD / CC0 / CC BY 4.0")
+        local_ok = backend.s.duckdb_path.exists()
+        return _dispatch(
+            ctx, "get_protein_family", args, lambda b: backend.get_protein_family(**args, blind_mode=b),
+            source_label="openmgdb local DuckDB clusters (RefSeq + EukProt v3 TCS + Pfam-A)",
+            license_label="U.S. Gov PD / CC0 / CC BY 4.0",
+            local_available=local_ok,
+            fallback_fn=lambda: proxies.proxy_get_protein_family(**args),
+            fallback_source_label="UniProt UniRef / InterPro (live proxy fallback)",
+            fallback_license_label="CC BY 4.0 / CC0",
+        )
 
     @mcp.tool()
     def get_protein_details(protein_id: str, include_cds: bool = False, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local/Cached] Retrieve full AA sequence, optional nucleotide CDS, Pfam hits, and genome/cluster metadata."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Retrieve full AA sequence, Pfam hits, and metadata. Uses local DuckDB when present, or UniProtKB / NCBI Entrez protein efetch live proxy fallback otherwise."""
         args = {"protein_id": protein_id.strip(), "include_cds": include_cds}
-        return _dispatch(ctx, "get_protein_details", args, lambda b: backend.get_protein_details(**args, blind_mode=b),
-                         source_label="openmgdb local DuckDB (RefSeq + EukProt v3 TCS + Pfam-A)", license_label="U.S. Gov PD / CC0 / CC BY 4.0")
+        local_ok = backend.s.duckdb_path.exists()
+        return _dispatch(
+            ctx, "get_protein_details", args, lambda b: backend.get_protein_details(**args, blind_mode=b),
+            source_label="openmgdb local DuckDB (RefSeq + EukProt v3 TCS + Pfam-A)",
+            license_label="U.S. Gov PD / CC0 / CC BY 4.0",
+            local_available=local_ok,
+            fallback_fn=lambda: proxies.proxy_get_protein_details(**args),
+            fallback_source_label="UniProtKB / NCBI Entrez efetch (live proxy fallback)",
+            fallback_license_label="CC BY 4.0 / U.S. Gov PD",
+        )
 
     @mcp.tool()
     def get_contig_dna(contig_id: str, start: int = 1, end: int = 64000, include_genes: bool = True, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local/Cached] Fetch raw genomic DNA window (<=64 kb) plus overlapping CDS coordinates."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Fetch raw genomic DNA window (<=64 kb) plus overlapping CDS coordinates. Uses local bgzipped contigs when present, or NCBI nuccore efetch live proxy fallback otherwise."""
         args = {"contig_id": contig_id.strip(), "start": start, "end": end, "include_genes": include_genes}
-        return _dispatch(ctx, "get_contig_dna", args, lambda b: backend.get_contig_dna(**args, blind_mode=b),
-                         source_label="openmgdb local bgzipped contigs (NCBI RefSeq)", license_label="U.S. Gov PD", allow_in_blind=False)
+        local_ok = backend.s.duckdb_path.exists() and backend.s.contigs_bgz.exists()
+        return _dispatch(
+            ctx, "get_contig_dna", args, lambda b: backend.get_contig_dna(**args, blind_mode=b),
+            source_label="openmgdb local bgzipped contigs (NCBI RefSeq)",
+            license_label="U.S. Gov PD",
+            allow_in_blind=False,
+            local_available=local_ok,
+            fallback_fn=lambda: proxies.proxy_get_contig_dna(**args),
+            fallback_source_label="NCBI Entrez nuccore efetch (live proxy fallback)",
+            fallback_license_label="U.S. Gov Public Domain",
+        )
 
     @mcp.tool()
     def explore_clusters(
@@ -599,6 +703,8 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
             "strict_eval_only": bool(s.strict_eval_only),
             "admin_token_configured": bool(s.admin_token),
             "custom_blind_salt": bool(s.blind_salt and s.blind_salt != "open-mgdb-blind-v1"),
+            "proxy_fallback_ready": True,
+            "cache_max_bytes": s.cache_max_bytes,
             "tiers": {
                 "tier0_local_permissive": "cached + R2 core (RefSeq + EukProt v3 TCS + Pfam-A + PDB/AFDB-SP/CATH50/BFVD/ProstT5)",
                 "tier1_permissive_live": "cached (EBI HMMER MGnify30/UniProt, NCBI QBLAST nr/RefSeq/SwissProt, Logan S3 6-frame, Ensembl, UniProt, InterPro, ENA, NCBI, MGnify, PRIDE, EuropePMC)",

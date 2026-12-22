@@ -35,17 +35,17 @@ flowchart TB
         Guard --> AdminREST
     end
 
-    SQLite[("SQLite WAL (telemetry.py)<br/>eval_runs · tool_calls JSONL · Tier 0 & 1 cache")]
+    SQLite[("SQLite WAL (telemetry.py)<br/>eval_runs · tool_calls JSONL · Bounded LRU Cache (512 MiB default)")]
 
-    subgraph Tier0["Tier 0: Local Core (8 tools · cached)"]
+    subgraph Tier0["Tier 0: Optional Local Core (8 tools · cached)"]
         Backend["OpenMGDBBackend (backends.py)<br/>Read-only DuckDB · faidx · Heavy Search Semaphore"]
-        Snapshot[("69.88 GiB Core Snapshot (Cloudflare R2)<br/>DuckDB 3.8 GiB · MMseqs2 37.6 GiB<br/>Foldseek + ProstT5 24.5 GiB · BGZF DNA 1.3 GiB")]
+        Snapshot[("Optional R2 Core Snapshot (--profile lite 5.1 GiB | full 69.9 GiB)<br/>DuckDB 3.8 GiB · BGZF DNA 1.3 GiB<br/>MMseqs2 37.6 GiB · Foldseek + ProstT5 24.5 GiB")]
         Backend --> Snapshot
     end
 
-    subgraph Live["Live Proxy Layer (proxies.py)"]
+    subgraph Live["Default Live Proxy Layer (proxies.py · 0 GiB required)"]
         Proxy["LiveProxyClient<br/>17-Host SSRF Allowlist · Rate Limiter · Response Sanitizer"]
-        T1["Tier 1: Permissive Live (11 tools · cached 7d)<br/>EBI HMMER (MGnify30/UniProt) · NCBI QBLAST<br/>Logan S3 + 6-frame MMseqs2 · Ensembl · UniProt<br/>InterPro · ENA · NCBI · MGnify · PRIDE · Europe PMC"]
+        T1["Tier 1 + Tier 0 Auto-Fallback (permissive · cached 7d + LRU)<br/>EBI HMMER (MGnify30/UniProt) · NCBI QBLAST & Entrez efetch/IPG<br/>Foldseek Permissive DBs · UniProt/UniRef · InterPro · Ensembl<br/>Logan S3 + 6-frame MMseqs2 · ENA · MGnify · PRIDE · Europe PMC"]
         T2["Tier 2: ShareAlike / Custom (4 tools · NEVER cached)<br/>GTDB R232 · Remote Foldseek (ESM Atlas, AFDB50)<br/>EMBL SPIRE · DOE JGI Portal"]
         Proxy -->|"cacheable=True"| T1
         Proxy -.->|"cacheable=False · args hashed"| T2
@@ -54,10 +54,10 @@ flowchart TB
     Clients -->|"HTTP /mcp"| Guard
     Clients -.->|"stdio"| Dispatch
     Harness --> Guard
-    Dispatch <-->|"atomic reserve/finalize + T0/T1 cache"| SQLite
+    Dispatch <-->|"atomic reserve/finalize + bounded T0/T1 cache"| SQLite
     AdminREST <-->|"run lifecycle & exports"| SQLite
-    Dispatch -->|"Tier 0"| Backend
-    Dispatch -->|"Tier 1 & 2"| Proxy
+    Dispatch -->|"Tier 0 (when local Core present)"| Backend
+    Dispatch -->|"Tier 1 & 2 (or Tier 0 auto-fallback)"| Proxy
 ```
 
 ## Tools and license tiers (23 MCP tools)
@@ -68,7 +68,7 @@ flowchart TB
 | **1. Permissive Live APIs** (11) | `search_hmmer_global` (MGnify30, UniProtKB), `search_ncbi_blast` (`nr`/RefSeq), `search_logan_run` (AWS Logan S3 + local 6-frame `MMseqs2`), `lookup_ensembl`, `lookup_uniprot`, `lookup_interpro`, `search_ena_sra`, `lookup_ncbi`, `search_mgnify`, `search_pride`, `search_literature` | PD, CC0, CC BY 4.0, Apache 2.0, INSDC / NIH Open Data | Cached locally in SQLite (7-day default TTL); not bundled in R2 |
 | **2. ShareAlike / Custom** (4) | `proxy_gtdb`, `proxy_foldseek_remote` (ESM Atlas, AFDB50, BFMD, GMGCL), `proxy_spire`, `proxy_jgi_portal` | CC BY-SA 4.0, DOE JGI Data Policy | Live pass-through only (`cacheable=False`; zero upstream responses cached, Tier 2 request args hashed in telemetry) |
 
-> **No 70 GiB download required to try Tier 1 & 2:** You can start the server immediately without pulling the Core snapshot; `/health` reports `local_core_ready: false` while all 15 live Tier 1 and Tier 2 tools remain callable (note `search_logan_run` still requires local `zstd` and `mmseqs`).
+> **Zero-download proxy mode works out of the box (0 GiB):** Start `openmgdb serve` immediately without pulling the R2 snapshot. All 15 live Tier 1/2 tools plus `get_run_budget` work immediately, and 6 of the 7 local Core tools (`search_sequence`, `search_structure`, `get_protein_details`, `get_contig_dna`, `get_genomic_neighborhood`, `get_protein_family`) automatically fall back to permissive live APIs (EBI HMMER, Foldseek permissive DBs, UniProt/UniRef, NCBI Entrez `efetch`/IPG) with bounded LRU SQLite caching (`OPENMGDB_CACHE_MAX_MB=512`). Strict `local-only` and `blind_mode=1` eval runs never fall back to external APIs. Pull `--profile lite` (~5.1 GiB) for local `explore_clusters` + instant DuckDB/DNA lookups, or `--profile full` (69.88 GiB) for local MMseqs2 + Foldseek + ProstT5 and offline blind evals.
 
 ### Core snapshot `v0.3` (`open-mgdb-v0.3-676c3574c360`)
 
@@ -87,7 +87,7 @@ flowchart TB
 
 ## Quickstart
 
-Plan for ~80 GiB of free disk space and 16+ GiB RAM for the full local Core snapshot.
+`openmgdb` runs immediately with **0 GiB downloaded** (live-proxying with bounded 512 MiB LRU caching). Optionally pull the R2 snapshot for local speed and offline/blind evals: `--profile lite` (~5.1 GiB: DuckDB + BGZF DNA) or `--profile full` (69.88 GiB: + MMseqs2 + 4 Foldseek DBs + ProstT5; plan for ~80 GiB free disk and 16+ GiB RAM).
 
 ### Docker Compose
 
@@ -99,30 +99,32 @@ cd openmgdb
 mkdir -p openmgdb-data
 export OPENMGDB_UID=$(id -u) OPENMGDB_GID=$(id -g)
 
-# Pull and verify the 69.88 GiB Core snapshot into ./openmgdb-data (resumes if interrupted)
-docker compose --profile setup run --rm pull
-
-# Start the MCP + REST server on http://127.0.0.1:8765/mcp
+# Start immediately in zero-download proxy mode on http://127.0.0.1:8765/mcp
 docker compose up -d
+
+# Optional: pull the local Core snapshot for millisecond local search & blind evals
+# (full 69.88 GiB, or append `--profile lite` for ~5.1 GiB DuckDB + DNA only)
+docker compose --profile setup run --rm pull
 ```
 
 For older x86_64 CPUs without AVX2, build with `docker compose build --build-arg X86_SIMD=sse41`. Set `OPENMGDB_DATA_DIR=/path/to/data` to keep the snapshot elsewhere.
 
-### Nix Flake (Linux & macOS)
+### Nix Flake / Local Python (Linux & macOS)
 
 ```bash
 git clone https://github.com/openmgdb/openmgdb.git
 cd openmgdb
 
-nix develop
+nix develop   # or use any Python >=3.12 environment for zero-download proxy mode
 uv venv --python python3 .venv
 uv pip install --python .venv/bin/python -e .
 
-# Optional preview before downloading 69.88 GiB
-.venv/bin/python scripts/pull_from_r2.py --dest . --dry-run
-.venv/bin/python scripts/pull_from_r2.py --dest .
-
+# Start immediately (0 GiB proxy mode)
 ./scripts/start_server.sh
+
+# Optional: pull ~5.1 GiB lite core (DuckDB + contigs/CDS) or full 69.88 GiB snapshot
+.venv/bin/python scripts/pull_from_r2.py --dest . --profile lite --dry-run
+.venv/bin/python scripts/pull_from_r2.py --dest . --profile full
 ```
 
 ### Manual install / rebuilding from scratch
@@ -193,7 +195,8 @@ curl http://127.0.0.1:8765/health
 | `OPENMGDB_SEARCH_THREADS` | `16` (`8` in Docker) | Threads per MMseqs2 / Foldseek invocation |
 | `OPENMGDB_MAX_CONCURRENT_HEAVY` | `2` | Semaphore cap on simultaneous MMseqs2 / Foldseek / Logan runs |
 | `OPENMGDB_HEAVY_WAIT_TIMEOUT_S` | `30` | Max seconds a heavy search waits for a semaphore slot before failing fast |
-| `OPENMGDB_TIER1_CACHE_TTL_S` | `604800` (7 days) | Cache TTL in seconds for Tier 1 live APIs (`0` = never expire; locked eval runs never expire) |
+| `OPENMGDB_TIER1_CACHE_TTL_S` | `604800` (7 days) | Cache TTL in seconds for Tier 1 live APIs and proxy fallbacks (`0` = never expire; locked eval runs never expire) |
+| `OPENMGDB_CACHE_MAX_MB` | `512` | Max SQLite response cache size in MiB before LRU eviction of unlocked entries (`0` = unlimited; locked eval evidence is never evicted) |
 | `OPENMGDB_API_KEY` | unset | Require `Authorization: Bearer <secret>` on all routes except `/health` |
 | `OPENMGDB_ADMIN_TOKEN` | unset | Require `X-Admin-Token: <secret>` on `/stats`, `/runs*`, and `/cache/stats` (mandatory when `OPENMGDB_STRICT_EVAL_ONLY=1`) |
 | `OPENMGDB_STRICT_EVAL_ONLY` | `0` | Reject any `/mcp` call not bound to a pre-registered locked, token-authenticated run matching current server policy & salt |

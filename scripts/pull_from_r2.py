@@ -16,6 +16,46 @@ DEFAULT_BASE_URL = "https://data.openmgdb.com"
 ALLOWED_ROOT_FILES = frozenset({"LICENSE", "ATTRIBUTION.md", "THIRD_PARTY_LICENSES.md"})
 ALLOWED_TOP_DIRS = frozenset({"data", "db"})
 RE_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+LITE_PROFILE_PREFIXES = (
+    "LICENSE",
+    "ATTRIBUTION.md",
+    "THIRD_PARTY_LICENSES.md",
+    "db/open_mgdb.duckdb",
+    "db/contigs.fna.bgz",
+    "db/cds.fna.bgz",
+)
+
+
+def select_manifest_subset(
+    all_files: list[dict],
+    all_symlinks: list[dict],
+    dest: Path,
+    *,
+    profile: str = "full",
+    only_prefixes: tuple[str, ...] = (),
+) -> tuple[list[dict], list[dict]]:
+    """Filter manifest files & symlinks by download profile and optional --only-prefix."""
+    if profile not in ("full", "lite"):
+        raise ValueError(f"Unsupported profile '{profile}'. Expected 'full' or 'lite'.")
+    files = list(all_files)
+    if profile == "lite":
+        files = [e for e in files if e["path"].startswith(LITE_PROFILE_PREFIXES)]
+    if only_prefixes:
+        files = [e for e in files if e["path"].startswith(only_prefixes)]
+
+    selected_paths = {e["path"] for e in files}
+    dest = dest.resolve()
+    symlinks: list[dict] = []
+    for sym in all_symlinks:
+        if only_prefixes and not sym["link"].startswith(only_prefixes):
+            continue
+        if profile == "lite" and not sym["link"].startswith(LITE_PROFILE_PREFIXES):
+            continue
+        link_path = safe_dest_path(dest, sym["link"], allow_symlink_leaf=True)
+        target_rel = (link_path.parent / sym["target"]).resolve().relative_to(dest).as_posix()
+        if target_rel in selected_paths:
+            symlinks.append(sym)
+    return files, symlinks
 
 
 def sha256_file(path: Path) -> str:
@@ -198,6 +238,12 @@ def main():
     p.add_argument("--skip-verify", action="store_true", help="Skip SHA256 verification (size check only)")
     p.add_argument("--dry-run", action="store_true", help="Show what would be downloaded without writing files")
     p.add_argument(
+        "--profile",
+        choices=["full", "lite"],
+        default="full",
+        help="Snapshot profile: 'full' (69.88 GiB with MMseqs2 + Foldseek + ProstT5) or 'lite' (~5.1 GiB DuckDB + BGZF contigs/CDS; sequence/structure queries use live proxy fallback)",
+    )
+    p.add_argument(
         "--only-prefix",
         action="append",
         default=[],
@@ -225,9 +271,13 @@ def main():
 
     all_files, all_symlinks = preflight_manifest(manifest, dest, skip_verify=args.skip_verify)
 
-    prefixes = tuple(args.only_prefix)
-    files = [e for e in all_files if not prefixes or e["path"].startswith(prefixes)]
-    symlinks = [s for s in all_symlinks if not prefixes or s["link"].startswith(prefixes)]
+    files, symlinks = select_manifest_subset(
+        all_files,
+        all_symlinks,
+        dest,
+        profile=args.profile,
+        only_prefixes=tuple(args.only_prefix),
+    )
 
     if args.dry_run:
         cached = 0

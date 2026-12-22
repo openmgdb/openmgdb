@@ -16,7 +16,7 @@ import httpx
 
 from . import __version__
 from .config import _default_root, env
-from .backends import sanitize_pdb_text, sanitize_text, validate_aa_sequence, validate_safe_id
+from .backends import looks_like_protein_id, sanitize_pdb_text, sanitize_text, validate_aa_sequence, validate_safe_id
 
 # Hardcoded SSRF-safe upstream allowlist + polite rate limits (min seconds between calls per host)
 UPSTREAM_HOSTS = {
@@ -41,6 +41,7 @@ UPSTREAM_HOSTS = {
 
 RE_SRA_ACC = re.compile(r"^[SED]RR\d{5,12}$")
 RE_SPECIES = re.compile(r"^[a-z][a-z0-9_]{2,60}$")
+RE_UNIPROT_ACC = re.compile(r"^[OPQ][0-9][A-Z0-9]{3}[0-9]$|^[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}$")
 RE_SECRET_PARAM = re.compile(r"(?i)((?:api[_-]?key|token|authorization)\s*[=:]\s*(?:bearer\s+)?)([^\s&'\"<>]+)")
 MAX_RESP_BYTES = 2_500_000
 MAX_LOGAN_ZST_BYTES = 180_000_000  # 180 MB compressed cap
@@ -200,7 +201,14 @@ class LiveProxyClient:
             raw = self._stream_bytes(client, "GET", url, host_key=host_key, max_bytes=MAX_RESP_BYTES, params=params)
             return json.loads(raw.decode("utf-8", errors="replace"))
 
-    def _get_text(self, host_key: str, path: str, timeout: float = 20.0, max_bytes: int = MAX_RESP_BYTES * 3) -> str:
+    def _get_text(
+        self,
+        host_key: str,
+        path: str,
+        params: Optional[dict[str, Any]] = None,
+        timeout: float = 20.0,
+        max_bytes: int = MAX_RESP_BYTES * 3,
+    ) -> str:
         self._throttle(host_key)
         base, _ = UPSTREAM_HOSTS[host_key]
         if not path.startswith("/"):
@@ -208,7 +216,7 @@ class LiveProxyClient:
         url = base + path
         headers = {"User-Agent": self._ua}
         with httpx.Client(timeout=timeout, follow_redirects=False, headers=headers) as client:
-            raw = self._stream_bytes(client, "GET", url, host_key=host_key, max_bytes=max_bytes)
+            raw = self._stream_bytes(client, "GET", url, host_key=host_key, max_bytes=max_bytes, params=params)
             return raw.decode("utf-8", errors="replace")
 
     # =========================================================================
@@ -1105,3 +1113,479 @@ class LiveProxyClient:
                 "ncbi_taxon_id": (o.get("top_hit") or {}).get("metadata", {}).get("ncbi_taxon_id"),
             })
         return {"total_hits": data.get("hits_total"), "returned": len(summary), "organisms": summary}
+
+    # =========================================================================
+    # PERMISSIVE LIVE FALLBACKS FOR TIER 0 TOOLS (ZERO-DOWNLOAD PROXY MODE)
+    # =========================================================================
+
+    @staticmethod
+    def _parse_single_fasta(raw_text: str) -> tuple[str, str]:
+        header = ""
+        seq_parts: list[str] = []
+        for line in (raw_text or "").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith(">"):
+                if header:
+                    break
+                header = s[1:].strip()
+            else:
+                seq_parts.append(s)
+        return header, "".join(seq_parts).upper()
+
+    @staticmethod
+    def _parse_ncbi_feature_table(ft_text: str, window_start: int = 1) -> list[dict[str, Any]]:
+        """Parse NCBI 5-column feature table (rettype=ft) into CDS records."""
+        genes: list[dict[str, Any]] = []
+        cur: Optional[dict[str, Any]] = None
+
+        def _clean_coord(val: str) -> Optional[int]:
+            c = val.strip().lstrip("<>")
+            return int(c) if c.isdigit() else None
+
+        def _flush() -> None:
+            nonlocal cur
+            if cur is not None:
+                s_pos = cur["start_pos"]
+                e_pos = cur["end_pos"]
+                cur["length_aa"] = max(0, (e_pos - s_pos + 1) // 3 - 1)
+                genes.append(cur)
+                cur = None
+
+        for raw_line in (ft_text or "").splitlines():
+            if not raw_line or raw_line.startswith(">Feature"):
+                continue
+            cols = raw_line.split("\t")
+            if len(cols) >= 3 and cols[0].strip() and cols[1].strip():
+                _flush()
+                ftype = cols[2].strip()
+                if ftype == "CDS":
+                    c1 = _clean_coord(cols[0])
+                    c2 = _clean_coord(cols[1])
+                    if c1 is not None and c2 is not None:
+                        strand = "+" if c1 <= c2 else "-"
+                        lo, hi = (c1, c2) if c1 <= c2 else (c2, c1)
+                        cur = {
+                            "protein_id": "",
+                            "gene_index": len(genes),
+                            "start_pos": window_start + lo - 1,
+                            "end_pos": window_start + hi - 1,
+                            "strand": strand,
+                            "length_aa": 0,
+                            "product": "",
+                            "locus_tag": "",
+                        }
+            elif cur is not None and len(cols) >= 5:
+                key = cols[3].strip()
+                val = cols[4].strip()
+                if key == "protein_id" and not cur["protein_id"]:
+                    parts = [p for p in val.split("|") if p]
+                    cur["protein_id"] = sanitize_text(parts[-1] if parts else val, 80)
+                elif key == "product" and not cur["product"]:
+                    cur["product"] = sanitize_text(val, 200)
+                elif key == "locus_tag" and not cur["locus_tag"]:
+                    cur["locus_tag"] = sanitize_text(val, 60)
+        _flush()
+        genes.sort(key=lambda g: (g["start_pos"], g["end_pos"]))
+        for idx, g in enumerate(genes):
+            g["gene_index"] = idx
+        return genes[:200]
+
+    def proxy_get_protein_details(self, protein_id: str, include_cds: bool = False) -> dict[str, Any]:
+        """Zero-download permissive fallback for get_protein_details via UniProtKB or NCBI Entrez efetch."""
+        ident = validate_safe_id(protein_id, "protein_id")
+        if ident.startswith("MGP"):
+            return {
+                "found": False,
+                "error": (
+                    f"Internal openmgdb ID '{ident}' requires the local Core snapshot "
+                    "(pull with `scripts/pull_from_r2.py --profile lite` or `--profile full`). "
+                    "In proxy mode, pass a UniProt or RefSeq accession (e.g. P0A799, NP_414542.1)."
+                ),
+            }
+
+        if RE_UNIPROT_ACC.match(ident.upper()):
+            u = self.lookup_uniprot(ident.upper(), mode="accession")
+            pfam_hits = [
+                {"pfam_acc": x["id"], "pfam_name": x["id"]}
+                for x in (u.get("cross_references") or [])
+                if x.get("db") == "Pfam" and x.get("id")
+            ]
+            return {
+                "found": True,
+                "protein_id": u.get("accession") or ident.upper(),
+                "uniprot_id": u.get("uniprot_id"),
+                "product": u.get("protein_name") or "",
+                "organism_name": u.get("organism") or "",
+                "gene_names": u.get("gene_names") or [],
+                "length_aa": u.get("length_aa") or len(u.get("sequence") or ""),
+                "aa_seq": u.get("sequence") or "",
+                "has_pfam": bool(pfam_hits),
+                "pfam_summary": "; ".join(p["pfam_acc"] for p in pfam_hits[:10]),
+                "pfam_hits": pfam_hits,
+                "annotations": u.get("annotations") or [],
+                "cross_references": u.get("cross_references") or [],
+                "has_cds": False,
+                "fallback_backend": "uniprot",
+            }
+
+        params: dict[str, Any] = {"db": "protein", "id": ident, "rettype": "fasta", "retmode": "text"}
+        if self._ncbi_key:
+            params["api_key"] = self._ncbi_key
+        raw = self._get_text("ncbi", "/efetch.fcgi", params=params, timeout=25.0)
+        hdr, seq = self._parse_single_fasta(raw)
+        if not hdr or not seq:
+            return {"found": False, "error": f"Protein '{ident}' not found in NCBI protein archive."}
+        acc_token = hdr.split()[0]
+        rest = hdr[len(acc_token):].strip()
+        organism = ""
+        m_org = re.search(r"\[([^\]]+)\]\s*$", rest)
+        if m_org:
+            organism = sanitize_text(m_org.group(1), 160)
+            rest = rest[:m_org.start()].strip()
+        return {
+            "found": True,
+            "protein_id": sanitize_text(acc_token, 80),
+            "refseq_acc": sanitize_text(acc_token, 80),
+            "product": sanitize_text(rest, 240),
+            "organism_name": organism,
+            "length_aa": len(seq),
+            "aa_seq": seq[:25000],
+            "has_cds": False,
+            "fallback_backend": "ncbi_efetch",
+        }
+
+    def proxy_get_contig_dna(
+        self,
+        contig_id: str,
+        start: int = 1,
+        end: int = 64000,
+        include_genes: bool = True,
+    ) -> dict[str, Any]:
+        """Zero-download permissive fallback for get_contig_dna via NCBI nuccore efetch (U.S. Gov PD)."""
+        cid = validate_safe_id(contig_id, "contig_id")
+        s_pos = max(1, int(start))
+        e_pos = int(end)
+        if e_pos < s_pos:
+            raise ValueError("end must be >= start")
+        if e_pos - s_pos + 1 > 64000:
+            e_pos = s_pos + 63999
+
+        fa_params: dict[str, Any] = {
+            "db": "nuccore", "id": cid, "seq_start": s_pos, "seq_stop": e_pos,
+            "rettype": "fasta", "retmode": "text",
+        }
+        if self._ncbi_key:
+            fa_params["api_key"] = self._ncbi_key
+        raw_fa = self._get_text("ncbi", "/efetch.fcgi", params=fa_params, timeout=30.0)
+        hdr, dna = self._parse_single_fasta(raw_fa)
+        if not dna:
+            return {"found": False, "error": f"Contig '{cid}' not found in NCBI nuccore."}
+        gc = round((dna.count("G") + dna.count("C")) / len(dna), 4) if dna else 0.0
+
+        genes: list[dict[str, Any]] = []
+        if include_genes:
+            ft_params: dict[str, Any] = {
+                "db": "nuccore", "id": cid, "seq_start": s_pos, "seq_stop": e_pos,
+                "rettype": "ft", "retmode": "text",
+            }
+            if self._ncbi_key:
+                ft_params["api_key"] = self._ncbi_key
+            try:
+                raw_ft = self._get_text("ncbi", "/efetch.fcgi", params=ft_params, timeout=30.0)
+                genes = self._parse_ncbi_feature_table(raw_ft, window_start=s_pos)
+            except Exception:
+                genes = []
+
+        return {
+            "found": True,
+            "contig_id": cid,
+            "description": sanitize_text(hdr, 240),
+            "window_start": s_pos,
+            "window_end": s_pos + len(dna) - 1,
+            "window_length_bp": len(dna),
+            "window_gc": gc,
+            "genes_in_window": genes,
+            "dna_sequence": dna,
+            "fallback_backend": "ncbi_efetch_nuccore",
+        }
+
+    def proxy_get_genomic_neighborhood(
+        self,
+        protein_id: str,
+        window_genes: int = 10,
+        include_dna: bool = False,
+        dna_flank_bp: int = 0,
+    ) -> dict[str, Any]:
+        """Zero-download permissive fallback for get_genomic_neighborhood via NCBI IPG + nuccore efetch."""
+        ident = validate_safe_id(protein_id, "protein_id")
+        if ident.startswith("MGP"):
+            return {
+                "found": False,
+                "error": (
+                    f"Internal openmgdb ID '{ident}' requires the local Core snapshot "
+                    "(pull with `scripts/pull_from_r2.py --profile lite`). "
+                    "In proxy mode, pass a RefSeq/INSDC protein accession (e.g. NP_414542.1, WP_000000001.1)."
+                ),
+            }
+        window_genes = max(1, min(30, int(window_genes)))
+        dna_flank_bp = max(0, min(10000, int(dna_flank_bp)))
+
+        ipg_params: dict[str, Any] = {"db": "protein", "id": ident, "rettype": "ipg", "retmode": "text"}
+        if self._ncbi_key:
+            ipg_params["api_key"] = self._ncbi_key
+        raw_ipg = self._get_text("ncbi", "/efetch.fcgi", params=ipg_params, timeout=25.0)
+        lines = [ln for ln in raw_ipg.splitlines() if ln.strip()]
+        if len(lines) < 2:
+            return {"found": False, "error": f"No genomic locus found in NCBI IPG for '{ident}'."}
+
+        header_cols = [c.strip().lower() for c in lines[0].split("\t")]
+        col_idx = {name: i for i, name in enumerate(header_cols)}
+        best: Optional[dict[str, Any]] = None
+        for ln in lines[1:50]:
+            parts = ln.split("\t")
+            nuc = parts[col_idx["nucleotide accession"]].strip() if "nucleotide accession" in col_idx and col_idx["nucleotide accession"] < len(parts) else ""
+            st = parts[col_idx["start"]].strip() if "start" in col_idx and col_idx["start"] < len(parts) else ""
+            sp = parts[col_idx["stop"]].strip() if "stop" in col_idx and col_idx["stop"] < len(parts) else ""
+            if not nuc or not st.isdigit() or not sp.isdigit():
+                continue
+            src = parts[col_idx["source"]].strip() if "source" in col_idx and col_idx["source"] < len(parts) else ""
+            cand = {
+                "source": src,
+                "contig_id": nuc,
+                "start": int(st),
+                "stop": int(sp),
+                "strand": parts[col_idx["strand"]].strip() if "strand" in col_idx and col_idx["strand"] < len(parts) else "+",
+                "organism": parts[col_idx["organism"]].strip() if "organism" in col_idx and col_idx["organism"] < len(parts) else "",
+                "assembly": parts[col_idx["assembly"]].strip() if "assembly" in col_idx and col_idx["assembly"] < len(parts) else "",
+            }
+            if best is None or (src == "RefSeq" and best["source"] != "RefSeq"):
+                best = cand
+                if src == "RefSeq":
+                    break
+
+        if best is None:
+            return {"found": False, "error": f"No coordinate-bearing locus found in NCBI IPG for '{ident}'."}
+
+        span = min(30000, max(5000, window_genes * 1500) + dna_flank_bp)
+        win_start = max(1, best["start"] - span)
+        win_end = best["stop"] + span
+        if win_end - win_start + 1 > 64000:
+            mid = (best["start"] + best["stop"]) // 2
+            win_start = max(1, mid - 32000)
+            win_end = win_start + 63999
+
+        contig_res = self.proxy_get_contig_dna(best["contig_id"], win_start, win_end, include_genes=True)
+        if not contig_res.get("found"):
+            return {"found": False, "error": f"Could not fetch locus contig '{best['contig_id']}' from NCBI."}
+
+        all_genes = contig_res.get("genes_in_window") or []
+        q_idx = next(
+            (
+                i for i, g in enumerate(all_genes)
+                if g.get("protein_id") == ident
+                or (g["start_pos"] <= best["stop"] and g["end_pos"] >= best["start"])
+            ),
+            len(all_genes) // 2 if all_genes else 0,
+        )
+        lo = max(0, q_idx - window_genes)
+        hi = min(len(all_genes), q_idx + window_genes + 1)
+        sliced = all_genes[lo:hi]
+        neighbors = []
+        prev_end: Optional[int] = None
+        for idx, g in enumerate(sliced):
+            s_pos, e_pos = int(g["start_pos"]), int(g["end_pos"])
+            intergenic = (s_pos - prev_end - 1) if prev_end is not None else None
+            prev_end = max(prev_end, e_pos) if prev_end is not None else e_pos
+            neighbors.append({
+                "is_query": (lo + idx) == q_idx,
+                "protein_id": g.get("protein_id") or "",
+                "gene_index": int(g["gene_index"]),
+                "start_pos": s_pos,
+                "end_pos": e_pos,
+                "strand": g["strand"],
+                "length_aa": int(g["length_aa"]),
+                "intergenic_bp_from_prev": intergenic,
+                "product": g.get("product") or "",
+                "locus_tag": g.get("locus_tag") or "",
+            })
+
+        out: dict[str, Any] = {
+            "found": True,
+            "query_protein_id": ident,
+            "contig": {
+                "contig_id": best["contig_id"],
+                "assembly_accession": sanitize_text(best["assembly"], 60),
+                "description": contig_res.get("description") or "",
+                "organism_name": sanitize_text(best["organism"], 180),
+            },
+            "neighbor_count": len(neighbors),
+            "neighbors": neighbors,
+            "fallback_backend": "ncbi_ipg_nuccore",
+        }
+        if include_dna:
+            out["dna_window"] = {
+                "start": contig_res["window_start"],
+                "end": contig_res["window_end"],
+                "length_bp": contig_res["window_length_bp"],
+                "wraps_origin": False,
+                "sequence": contig_res["dna_sequence"],
+            }
+        return out
+
+    def proxy_get_protein_family(
+        self,
+        cluster_or_protein_id: str,
+        max_members: int = 20,
+        include_sequences: bool = False,
+    ) -> dict[str, Any]:
+        """Zero-download permissive fallback for get_protein_family via UniProt UniRef50 or InterPro."""
+        ident = validate_safe_id(cluster_or_protein_id, "cluster_or_protein_id")
+        max_members = max(1, min(50, int(max_members)))
+        if ident.startswith(("MGC", "MGP")):
+            return {
+                "found": False,
+                "error": (
+                    f"Internal openmgdb ID '{ident}' requires the local Core snapshot "
+                    "(pull with `scripts/pull_from_r2.py --profile lite`). "
+                    "In proxy mode, pass a UniRef ID (e.g. UniRef50_P0A799), UniProt accession (P0A799), or Pfam/InterPro ID (PF00078)."
+                ),
+            }
+
+        if ident.upper().startswith(("PF", "IPR")):
+            ip = self.lookup_interpro(ident.upper())
+            return {
+                "found": True,
+                "cluster_id": ip.get("accession") or ident.upper(),
+                "name": ip.get("name"),
+                "source_database": ip.get("source_database"),
+                "description": ip.get("description"),
+                "counters": ip.get("counters"),
+                "go_terms": ip.get("go_terms"),
+                "fallback_backend": "interpro",
+            }
+
+        if ident.startswith(("UniRef50_", "UniRef90_", "UniRef100_")):
+            data = self._get_json("uniprot", f"/uniref/{ident}.json")
+        elif RE_UNIPROT_ACC.match(ident.upper()):
+            srch = self._get_json(
+                "uniprot",
+                "/uniref/search",
+                params={"query": f"uniprot_id:{ident.upper()} AND identity:0.5", "format": "json", "size": 1},
+            )
+            hits = srch.get("results") or []
+            if not hits:
+                return {"found": False, "error": f"No UniRef50 cluster found for '{ident}'."}
+            data = hits[0]
+        else:
+            return {
+                "found": False,
+                "error": "In proxy mode, pass a UniRef ID (UniRef50_*), UniProt accession, or Pfam/InterPro accession.",
+            }
+
+        rep = data.get("representativeMember") or {}
+        raw_members = (data.get("members") or [])[:max_members]
+        members = []
+        if rep:
+            rep_entry: dict[str, Any] = {
+                "protein_id": sanitize_text(rep.get("memberId"), 80),
+                "is_representative": True,
+                "organism_name": sanitize_text(rep.get("organismName"), 160),
+                "length_aa": rep.get("sequenceLength"),
+                "product": sanitize_text(rep.get("proteinName"), 200),
+            }
+            if include_sequences and (rep.get("sequence") or {}).get("value"):
+                rep_entry["aa_seq"] = (rep["sequence"]["value"])[:4000]
+            members.append(rep_entry)
+        for m in raw_members:
+            mid = m.get("memberId")
+            if rep and mid == rep.get("memberId"):
+                continue
+            members.append({
+                "protein_id": sanitize_text(mid, 80),
+                "is_representative": False,
+                "organism_name": sanitize_text(m.get("organismName"), 160),
+                "length_aa": m.get("sequenceLength"),
+                "product": sanitize_text(m.get("proteinName"), 200),
+            })
+            if len(members) >= max_members:
+                break
+
+        return {
+            "found": True,
+            "cluster_id": sanitize_text(data.get("id"), 80),
+            "name": sanitize_text(data.get("name"), 200),
+            "rep_protein_id": sanitize_text(rep.get("memberId"), 80),
+            "size": int(data.get("memberCount") or len(members)),
+            "common_taxon": sanitize_text((data.get("commonTaxon") or {}).get("scientificName"), 140),
+            "members_returned": len(members),
+            "members": members,
+            "fallback_backend": "uniprot_uniref",
+        }
+
+    def proxy_search_sequence(
+        self,
+        query: str,
+        max_hits: int = 25,
+        evalue: float = 1e-3,
+    ) -> dict[str, Any]:
+        """Zero-download permissive fallback for search_sequence via EMBL-EBI HMMER phmmer (UniProtKB)."""
+        q_clean = (query or "").strip()
+        resolved_from: Optional[str] = None
+        if RE_UNIPROT_ACC.match(q_clean.upper()) or looks_like_protein_id(q_clean):
+            det = self.proxy_get_protein_details(q_clean)
+            if not det.get("found") or not det.get("aa_seq"):
+                raise ValueError(det.get("error") or f"Could not resolve sequence for '{q_clean}'.")
+            aa = det["aa_seq"]
+            resolved_from = det.get("protein_id") or q_clean
+        else:
+            aa = validate_aa_sequence(q_clean)
+
+        hm = self.search_hmmer_global(sequence=aa, database="uniprot", max_hits=max_hits)
+        filtered = []
+        for h in hm.get("hits") or []:
+            ev = h.get("evalue")
+            try:
+                if ev is not None and float(ev) > float(evalue):
+                    continue
+            except (TypeError, ValueError):
+                pass
+            filtered.append(h)
+        return {
+            "query_length_aa": len(aa),
+            "resolved_from": resolved_from,
+            "database": "uniprot",
+            "total_hits": hm.get("total_hits"),
+            "hit_count": len(filtered),
+            "hits": filtered,
+            "fallback_backend": "ebi_hmmer",
+        }
+
+    def proxy_search_structure(
+        self,
+        query: str,
+        target_db: str = "fast",
+        max_hits: int = 25,
+    ) -> dict[str, Any]:
+        """Zero-download permissive fallback for search_structure via Foldseek Web (CC0 / CC BY 4.0 DBs only)."""
+        db_map = {
+            "fast": ["pdb100", "afdb_swissprot", "cath50"],
+            "all": ["pdb100", "afdb_swissprot", "cath50", "bfvd_v3"],
+            "pdb": ["pdb100"],
+            "afdb_sp": ["afdb_swissprot"],
+            "cath50": ["cath50"],
+            "bfvd": ["bfvd_v3"],
+        }
+        dbs = db_map.get(target_db)
+        if dbs is None:
+            raise ValueError("target_db must be one of: fast, all, pdb, afdb_sp, cath50, bfvd")
+        res = self.proxy_foldseek_remote(query=query, databases=dbs, mode="3diaa", max_hits=max_hits)
+        return {
+            "query_mode": "pdb_text" if "ATOM  " in (query or "") else "remote_structure_id",
+            "searched_dbs": res.get("searched_dbs") or dbs,
+            "hit_count": res.get("hit_count", 0),
+            "hits": res.get("hits") or [],
+            "ticket_id": res.get("ticket_id"),
+            "fallback_backend": "foldseek_remote_permissive",
+        }

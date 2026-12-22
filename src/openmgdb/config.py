@@ -33,6 +33,7 @@ class Settings:
     max_concurrent_heavy: int = 2
     heavy_wait_timeout_s: float = 30.0
     tier1_cache_ttl_s: int = 604800
+    cache_max_bytes: int = 512 * 1024 * 1024
 
 
 def env(name: str, default: str | None = None) -> str | None:
@@ -64,6 +65,8 @@ def load_settings() -> Settings:
     max_heavy = max(1, min(16, int(env("MAX_CONCURRENT_HEAVY", "2") or "2")))
     heavy_wait = max(1.0, min(300.0, float(env("HEAVY_WAIT_TIMEOUT_S", "30") or "30")))
     tier1_ttl = max(0, int(env("TIER1_CACHE_TTL_S", "604800") or "604800"))
+    cache_max_mb = max(0, min(1_048_576, int(env("CACHE_MAX_MB", "512") or "512")))
+    cache_max_bytes = cache_max_mb * 1024 * 1024
     return Settings(
         root=root,
         db_dir=db_dir,
@@ -91,4 +94,5 @@ def load_settings() -> Settings:
         max_concurrent_heavy=max_heavy,
         heavy_wait_timeout_s=heavy_wait,
         tier1_cache_ttl_s=tier1_ttl,
+        cache_max_bytes=cache_max_bytes,
     )

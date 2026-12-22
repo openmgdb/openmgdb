@@ -7,7 +7,7 @@ services:
     profiles: ["setup"]
     volumes:
       - ${OPENMGDB_DATA_DIR:-./openmgdb-data}:/data
-    command: ["python", "/app/scripts/pull_from_r2.py", "--dest", "/data"]
+    command: ["python", "/app/scripts/pull_from_r2.py", "--dest", "/data", "--profile", "${OPENMGDB_PULL_PROFILE:-full}"]
 
   # MCP (Streamable HTTP) + REST telemetry server on localhost:8765
   openmgdb:
@@ -22,6 +22,7 @@ services:
       OPENMGDB_MAX_CONCURRENT_HEAVY: ${OPENMGDB_MAX_CONCURRENT_HEAVY:-2}
       OPENMGDB_HEAVY_WAIT_TIMEOUT_S: ${OPENMGDB_HEAVY_WAIT_TIMEOUT_S:-30}
       OPENMGDB_TIER1_CACHE_TTL_S: ${OPENMGDB_TIER1_CACHE_TTL_S:-604800}
+      OPENMGDB_CACHE_MAX_MB: ${OPENMGDB_CACHE_MAX_MB:-512}
       OPENMGDB_API_KEY: ${OPENMGDB_API_KEY:-${OPEN_MGDB_API_KEY:-}}
       OPENMGDB_ADMIN_TOKEN: ${OPENMGDB_ADMIN_TOKEN:-${OPEN_MGDB_ADMIN_TOKEN:-}}
       OPENMGDB_STRICT_EVAL_ONLY: ${OPENMGDB_STRICT_EVAL_ONLY:-${OPEN_MGDB_STRICT_EVAL_ONLY:-0}}

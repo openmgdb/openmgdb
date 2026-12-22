@@ -115,7 +115,8 @@ class OpenMGDBBackend:
             if not self.s.duckdb_path.exists():
                 raise RuntimeError(
                     f"Local Core snapshot not found at {self.s.duckdb_path}. "
-                    "Pull it with `scripts/pull_from_r2.py` (or set OPENMGDB_ROOT)."
+                    "Pull the ~5.1 GiB lite snapshot (`scripts/pull_from_r2.py --profile lite`) "
+                    "or full 70 GiB snapshot (`scripts/pull_from_r2.py --profile full`), or set OPENMGDB_ROOT."
                 )
             con = duckdb.connect(str(self.s.duckdb_path), read_only=True)
             con.execute("PRAGMA threads=4;")
@@ -204,6 +205,7 @@ class OpenMGDBBackend:
         if not self.s.duckdb_path.exists():
             return {
                 "local_core_ready": False,
+                "lite_core_ready": False,
                 "db_version": self.db_version,
                 "built_utc": "",
                 "stats": {},
@@ -216,9 +218,11 @@ class OpenMGDBBackend:
         meta = dict(con.execute("SELECT key, value FROM metadata").fetchall())
         stats = json.loads(meta.get("stats_json", "{}"))
         cur_ver = meta.get("db_version", self.db_version)
+        lite_core_ready = bool(contigs_ready)
         local_core_ready = bool(contigs_ready and mmseqs_ready and mmseqs_reps_ready)
         return {
             "local_core_ready": local_core_ready,
+            "lite_core_ready": lite_core_ready,
             "db_version": cur_ver,
             "built_utc": meta.get("built_utc", ""),
             "stats": stats,
