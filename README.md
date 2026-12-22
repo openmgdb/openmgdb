@@ -1,6 +1,9 @@
 # openmgdb
 
-A self-hostable biology database and MCP server for running any AI model on public genomic, protein, and 3D structure data.
+openmgdb is a self-hostable MCP server that lets AI models search public protein sequences, genomes, and 3D structures.
+
+- **Live APIs** let you search beyond the local snapshot. By default, `search_hmmer_global` queries [128.7 million MGnify30-C2 cluster representatives](https://docs.mgnify.org/src/docs/mgnify-proteins-sequence-search.html) through EMBL-EBI’s HMMER API. Each representative stands for a group of related sequences. You can also search UniProtKB and NCBI databases.
+- **Local search** covers **7.23 million proteins across 20,318 genomes and proteomes**. The 69.88 GiB Core snapshot includes prebuilt indexes for offline searches against a fixed dataset.
 
 ## Why we built this
 
