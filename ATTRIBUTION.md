@@ -1,6 +1,6 @@
 # Data & Model Attribution (`openmgdb`)
 
-The `openmgdb` **software** is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** ([`LICENSE`](LICENSE)): MIT-style permissive terms for everyone except Anthropic, PBC. It is source-available, not an OSI-approved open-source license.
+The `openmgdb` **software** is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** ([`LICENSE`](LICENSE)): MIT-style permissive terms for everyone except Anthropic, PBC.
 Full verbatim third-party license texts (MIT, AFL-3.0, CC BY 4.0, CC0 1.0) are included in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 
 The **Core R2 data snapshot** (`core/`) strictly contains **permissively licensed** datasets (**U.S. Gov Public Domain / CC0 1.0 / CC BY 4.0 / MIT / AFL-3.0**) — **zero ShareAlike (`CC BY-SA`) and zero Non-Commercial (`CC BY-NC`) data** are included in the Core snapshot or SQLite cache.
