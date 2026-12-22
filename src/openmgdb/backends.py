@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import json
@@ -18,11 +19,13 @@ import duckdb
 from .config import Settings
 
 # Strict input allowlists (defense against injection / path traversal)
-RE_SAFE_ID = re.compile(r"^[A-Za-z0-9._|:-]{1,80}$")
+RE_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 RE_AA_CLEAN = re.compile(r"^[ACDEFGHIKLMNPQRSTVWYXBZJUO*]+$")
 RE_PDB_ID = re.compile(r"^[0-9][A-Za-z0-9]{3}(_[A-Za-z0-9]{1,4})?$")
 RE_UNIPROT_ID = re.compile(r"^[OPQ][0-9][A-Z0-9]{3}[0-9]$|^[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2}$")
 RE_CTRL = re.compile(r"[\x00-\x1f\x7f]+")
+FOLDSEEK_MAX_SEQS = 200
+MMSEQS_REPS_MAX_SEQS = 300
 
 
 def sanitize_text(val: Any, max_len: int = 240) -> str:
@@ -40,7 +43,7 @@ def sanitize_text(val: Any, max_len: int = 240) -> str:
 def validate_safe_id(val: str, field: str = "id") -> str:
     s = (val or "").strip()
     if not RE_SAFE_ID.match(s) or ".." in s:
-        raise ValueError(f"Invalid {field}: must match [A-Za-z0-9._|:-]{{1,80}}")
+        raise ValueError(f"Invalid {field}: must match [A-Za-z0-9._-]{{1,80}}")
     return s
 
 
@@ -81,6 +84,8 @@ class OpenMGDBBackend:
         self._env["PATH"] = f"{extra_path}:{self._env.get('PATH', '')}"
         self._tls = threading.local()
         self.db_version = self._load_db_version()
+        self._cath_lock = threading.Lock()
+        self._cath_map: Optional[dict[str, str]] = None
 
     def _con(self) -> duckdb.DuckDBPyConnection:
         con = getattr(self._tls, "duck", None)
@@ -95,6 +100,46 @@ class OpenMGDBBackend:
             return "open-mgdb-unbuilt"
         row = self._con().execute("SELECT value FROM metadata WHERE key = 'db_version'").fetchone()
         return row[0] if row else "open-mgdb-v0.1"
+
+
+    def _get_cath_map(self) -> dict[str, str]:
+        if self._cath_map is not None:
+            return self._cath_map
+        with self._cath_lock:
+            if self._cath_map is not None:
+                return self._cath_map
+            cmap: dict[str, str] = {}
+            p = self.s.cath50_superfamilies_path
+            if p.exists():
+                with gzip.open(p, "rt", encoding="utf-8") as f:
+                    for line in f:
+                        parts = line.rstrip("\n").split("\t")
+                        if len(parts) == 2:
+                            cmap[parts[0]] = parts[1]
+            self._cath_map = cmap
+            return cmap
+
+    def _fetch_contig_span(
+        self,
+        contig_id: str,
+        start: int,
+        end: int,
+        contig_len: int,
+        is_circular: bool = False,
+    ) -> str:
+        """Fetch 1-based inclusive genomic span, supporting origin wrap-around on circular contigs."""
+        s = max(1, int(start))
+        e = int(end)
+        c_len = int(contig_len)
+        if is_circular and e > c_len:
+            wrap_end = min(c_len, e - c_len)
+            p1 = self._fetch_faidx_seq(self.s.contigs_bgz, f"{contig_id}:{s}-{c_len}")
+            p2 = self._fetch_faidx_seq(self.s.contigs_bgz, f"{contig_id}:1-{wrap_end}") if wrap_end >= 1 else ""
+            return p1 + p2
+        e = min(c_len, e)
+        if e < s:
+            return ""
+        return self._fetch_faidx_seq(self.s.contigs_bgz, f"{contig_id}:{s}-{e}")
 
     def _anon_id(self, prefix: str, raw: str) -> str:
         digest = hmac.new(
@@ -136,11 +181,15 @@ class OpenMGDBBackend:
             "mmseqs_ready": self.s.mmseqs_proteins_db.exists(),
         }
 
-    def _resolve_protein_row(self, identifier: str) -> Optional[dict[str, Any]]:
+    def _resolve_protein_row(self, identifier: str, blind_mode: bool = False) -> Optional[dict[str, Any]]:
         ident = validate_safe_id(identifier, "protein_id")
+        if blind_mode and not ident.startswith("MGP"):
+            return None
         con = self._con()
+        where_clause = "WHERE p.protein_id = ?" if blind_mode else "WHERE p.protein_id = ? OR p.refseq_acc = ?"
+        params = [ident] if blind_mode else [ident, ident]
         row = con.execute(
-            """
+            f"""
             SELECT p.protein_id, p.refseq_acc, p.contig_id, p.assembly_accession,
                    p.gene_index, p.start_pos, p.end_pos, p.strand, p.exon_count,
                    p.length_aa, p.product, p.locus_tag, p.cluster_id,
@@ -153,10 +202,10 @@ class OpenMGDBBackend:
             FROM proteins p
             JOIN genomes g ON p.assembly_accession = g.assembly_accession
             JOIN clusters c ON p.cluster_id = c.cluster_id
-            WHERE p.protein_id = ? OR p.refseq_acc = ?
+            {where_clause}
             LIMIT 1
             """,
-            [ident, ident],
+            params,
         ).fetchone()
         if row is None:
             return None
@@ -170,9 +219,9 @@ class OpenMGDBBackend:
         return "".join(lines).upper()
 
     def get_protein_details(self, protein_id: str, include_cds: bool = False, blind_mode: bool = False) -> dict[str, Any]:
-        rec = self._resolve_protein_row(protein_id)
+        rec = self._resolve_protein_row(protein_id, blind_mode=blind_mode)
         if rec is None:
-            return {"found": False, "error": f"Protein '{protein_id}' not found."}
+            return {"found": False, "error": "Protein not found."}
 
         con = self._con()
         pfam_rows = con.execute(
@@ -224,6 +273,7 @@ class OpenMGDBBackend:
                 "dn_ds": rec["dn_ds"],
                 "dn_ds_pairs": int(rec["dn_ds_pairs"]),
             },
+            "domain": rec["domain"],
             "aa_seq": rec["aa_seq"],
             "has_cds": bool(rec["has_cds"]),
         }
@@ -232,7 +282,6 @@ class OpenMGDBBackend:
                 "refseq_acc": rec["refseq_acc"],
                 "locus_tag": sanitize_text(rec["locus_tag"], 80),
                 "product": sanitize_text(rec["product"], 240),
-                "domain": rec["domain"],
                 "organism_name": sanitize_text(rec["organism_name"], 180),
                 "genus": sanitize_text(rec["genus"], 100),
                 "taxid": int(rec["taxid"]),
@@ -260,9 +309,9 @@ class OpenMGDBBackend:
     ) -> dict[str, Any]:
         window_genes = max(1, min(30, int(window_genes)))
         dna_flank_bp = max(0, min(10000, int(dna_flank_bp)))
-        rec = self._resolve_protein_row(protein_id)
+        rec = self._resolve_protein_row(protein_id, blind_mode=blind_mode)
         if rec is None:
-            return {"found": False, "error": f"Protein '{protein_id}' not found."}
+            return {"found": False, "error": "Protein not found."}
 
         con = self._con()
         contig_row = con.execute(
@@ -326,9 +375,9 @@ class OpenMGDBBackend:
                 "length": int(contig_row[2]) if contig_row else None,
                 "gc_content": float(contig_row[3]) if contig_row else None,
                 "is_circular": bool(contig_row[4]) if contig_row else False,
+                "domain": rec["domain"],
                 **({} if blind_mode else {
                     "description": sanitize_text(contig_row[1], 240) if contig_row else "",
-                    "domain": rec["domain"],
                     "organism_name": sanitize_text(rec["organism_name"], 180),
                     "host": sanitize_text(rec["host"], 120),
                 }),
@@ -339,18 +388,22 @@ class OpenMGDBBackend:
 
         if include_dna and neighbors and contig_row and self.s.contigs_bgz.exists():
             c_len = int(contig_row[2])
+            is_circ = bool(contig_row[4])
+            raw_max_end = max(n["end_pos"] for n in neighbors) + dna_flank_bp
+            max_allowed_end = (c_len * 2) if (is_circ and raw_max_end > c_len) else c_len
             win_start = max(1, min(n["start_pos"] for n in neighbors) - dna_flank_bp)
-            win_end = min(c_len, max(n["end_pos"] for n in neighbors) + dna_flank_bp)
+            win_end = min(max_allowed_end, raw_max_end)
             if win_end - win_start + 1 > 64000:
                 # Center 64kb around query gene
                 mid = (int(rec["start_pos"]) + int(rec["end_pos"])) // 2
                 win_start = max(1, mid - 32000)
-                win_end = min(c_len, win_start + 63999)
-            dna = self._fetch_faidx_seq(self.s.contigs_bgz, f"{rec['contig_id']}:{win_start}-{win_end}")
+                win_end = min(max_allowed_end, win_start + 63999)
+            dna = self._fetch_contig_span(rec["contig_id"], win_start, win_end, c_len, is_circ)
             out["dna_window"] = {
                 "start": win_start,
                 "end": win_end,
                 "length_bp": len(dna),
+                "wraps_origin": bool(is_circ and win_end > c_len),
                 "sequence": dna,
             }
 
@@ -365,8 +418,8 @@ class OpenMGDBBackend:
         blind_mode: bool = False,
     ) -> dict[str, Any]:
         cid = validate_safe_id(contig_id, "contig_id")
-        if blind_mode and cid.startswith("CONTIG_"):
-            return {"found": False, "error": "In blind mode, retrieve DNA via get_genomic_neighborhood(protein_id, include_dna=True)."}
+        if blind_mode:
+            return {"found": False, "error": "get_contig_dna is disabled in blind mode; use get_genomic_neighborhood(protein_id, include_dna=True)."}
         con = self._con()
         crow = con.execute(
             """
@@ -457,17 +510,25 @@ class OpenMGDBBackend:
 
         cid = ident
         if not ident.startswith("MGC"):
-            row = con.execute(
-                "SELECT cluster_id FROM proteins WHERE protein_id = ? OR refseq_acc = ? LIMIT 1",
-                [ident, ident],
-            ).fetchone()
+            if blind_mode:
+                if not ident.startswith("MGP"):
+                    return {"found": False, "error": "Cluster or protein not found."}
+                row = con.execute(
+                    "SELECT cluster_id FROM proteins WHERE protein_id = ? LIMIT 1",
+                    [ident],
+                ).fetchone()
+            else:
+                row = con.execute(
+                    "SELECT cluster_id FROM proteins WHERE protein_id = ? OR refseq_acc = ? LIMIT 1",
+                    [ident, ident],
+                ).fetchone()
             if row is None:
-                return {"found": False, "error": f"No protein or cluster found for '{ident}'."}
+                return {"found": False, "error": "Cluster or protein not found."}
             cid = row[0]
 
         crow = con.execute("SELECT * FROM clusters WHERE cluster_id = ?", [cid]).fetchone()
         if crow is None:
-            return {"found": False, "error": f"Cluster '{cid}' not found."}
+            return {"found": False, "error": "Cluster not found."}
         ccols = [d[0] for d in con.description]
         cdict = dict(zip(ccols, crow))
 
@@ -540,12 +601,12 @@ class OpenMGDBBackend:
                 "assembly_accession": self._anon_id("GENOME", r[3]) if blind_mode else r[3],
                 "gene_index": int(r[4]),
                 "length_aa": int(r[5]),
+                "domain": r[7],
             }
             if not blind_mode:
                 m.update({
                     "refseq_acc": r[1],
                     "product": sanitize_text(r[6], 200),
-                    "domain": r[7],
                     "organism_name": sanitize_text(r[8], 160),
                     "genus": sanitize_text(r[9], 80),
                     "seq_rel_date": r[10],
@@ -718,6 +779,7 @@ class OpenMGDBBackend:
         min_seq_id: float = 0.0,
         evalue: float = 1e-3,
         sensitivity: float = 5.7,
+        representatives_only: bool = False,
         blind_mode: bool = False,
     ) -> dict[str, Any]:
         max_hits = max(1, min(200, int(max_hits)))
@@ -728,9 +790,11 @@ class OpenMGDBBackend:
         q_clean = (query or "").strip()
         resolved_from = None
         if len(q_clean) <= 80 and RE_SAFE_ID.match(q_clean) and not (len(q_clean) >= 30 and RE_AA_CLEAN.match(q_clean.upper())):
-            rec = self._resolve_protein_row(q_clean)
+            if blind_mode and not q_clean.startswith("MGP"):
+                raise ValueError("In blind mode, protein ID queries must use internal MGP identifiers.")
+            rec = self._resolve_protein_row(q_clean, blind_mode=blind_mode)
             if rec is None:
-                raise ValueError(f"Query '{q_clean}' looks like an ID but was not found in openmgdb.")
+                raise ValueError("Protein ID not found in openmgdb.")
             aa = rec["aa_seq"]
             resolved_from = rec["protein_id"]
         else:
@@ -744,15 +808,19 @@ class OpenMGDBBackend:
             mm_tmp = work / "tmp"
             mm_tmp.mkdir()
 
+            target_db = self.s.mmseqs_reps_db if representatives_only else self.s.mmseqs_proteins_db
+            if not target_db.exists():
+                raise RuntimeError(f"MMseqs2 target database '{target_db.name}' is not built.")
+            max_seqs_cap = max(max_hits * 4, MMSEQS_REPS_MAX_SEQS) if representatives_only else max(max_hits * 2, 100)
             self._run_subproc(
                 [
                     "mmseqs", "easy-search",
-                    str(q_faa), str(self.s.mmseqs_proteins_db), str(out_tsv), str(mm_tmp),
+                    str(q_faa), str(target_db), str(out_tsv), str(mm_tmp),
                     "--threads", str(self.s.search_threads),
                     "-e", str(evalue),
                     "--min-seq-id", str(min_seq_id),
                     "-s", str(sensitivity),
-                    "--max-seqs", str(max(max_hits * 2, 100)),
+                    "--max-seqs", str(max_seqs_cap),
                     "--format-output", "target,fident,alnlen,qstart,qend,tstart,tend,qcov,tcov,evalue,bits",
                     "-v", "0",
                 ],
@@ -783,7 +851,7 @@ class OpenMGDBBackend:
                             break
 
             if not raw_hits:
-                return {"query_length_aa": len(aa), "resolved_from": resolved_from, "hit_count": 0, "hits": []}
+                return {"query_length_aa": len(aa), "resolved_from": resolved_from, "representatives_only": bool(representatives_only), "hit_count": 0, "hits": []}
 
             ids = [h["protein_id"] for h in raw_hits]
             placeholders = ",".join(["?"] * len(ids))
@@ -818,13 +886,13 @@ class OpenMGDBBackend:
                     "pfam_summary": sanitize_text(r[9], 180),
                     "contig_id": self._anon_id("CONTIG", r[2]) if blind_mode else r[2],
                     "gene_index": int(r[4]),
+                    "domain": r[12],
                 }
                 if not blind_mode:
                     item.update({
                         "refseq_acc": r[1],
                         "assembly_accession": r[3],
                         "product": sanitize_text(r[6], 200),
-                        "domain": r[12],
                         "organism_name": sanitize_text(r[13], 160),
                         "genus": sanitize_text(r[14], 80),
                     })
@@ -833,6 +901,7 @@ class OpenMGDBBackend:
             return {
                 "query_length_aa": len(aa),
                 "resolved_from": resolved_from,
+                "representatives_only": bool(representatives_only),
                 "hit_count": len(enriched),
                 "hits": enriched,
             }
@@ -903,9 +972,11 @@ class OpenMGDBBackend:
                 )
             else:
                 if mode == "protein_id":
-                    rec = self._resolve_protein_row(q_raw)
+                    if blind_mode and not q_raw.startswith("MGP"):
+                        raise ValueError("In blind mode, protein ID queries must use internal MGP identifiers.")
+                    rec = self._resolve_protein_row(q_raw, blind_mode=blind_mode)
                     if rec is None:
-                        raise ValueError(f"Protein '{q_raw}' not found in openmgdb.")
+                        raise ValueError("Protein ID not found in openmgdb.")
                     aa = rec["aa_seq"]
                     resolved_from = rec["protein_id"]
                 else:
@@ -937,7 +1008,7 @@ class OpenMGDBBackend:
                         "foldseek", "search", str(q_db), str(tpath), str(res_db), str(t_tmp),
                         "--threads", str(self.s.search_threads),
                         "-e", str(evalue),
-                        "--max-seqs", str(max(max_hits * 2, 100)),
+                        "--max-seqs", str(max(max_hits * 2, FOLDSEEK_MAX_SEQS)),
                         "-a",
                         "-v", "0",
                     ],
@@ -966,7 +1037,7 @@ class OpenMGDBBackend:
                             if len(parts) < min_cols:
                                 continue
                             tid = sanitize_text(parts[0], 100)
-                            all_hits.append({
+                            hit_rec: dict[str, Any] = {
                                 "target_db": tname,
                                 "target_id": tid,
                                 "fident": round(float(parts[1]), 4),
@@ -981,11 +1052,37 @@ class OpenMGDBBackend:
                                 "bits": float(parts[10]),
                                 "prob": round(float(parts[11]), 4) if has_ca else None,
                                 "alntmscore": round(float(parts[12]), 4) if has_ca else None,
-                            })
+                            }
+                            if tname == "cath50":
+                                hit_rec["cath_superfamily"] = self._get_cath_map().get(tid)
+                            all_hits.append(hit_rec)
 
-            # Sort merged hits across DBs by bitscore descending, evalue ascending
-            all_hits.sort(key=lambda h: (-h["bits"], h["evalue"]))
-            top_hits = all_hits[:max_hits]
+            # Sort each DB internally by (-bits, evalue), then interleave across DBs when multiple DBs
+            # are queried so domain-level DBs (e.g. cath50) are never starved by full-length DBs (e.g. afdb_sp).
+            if len(targets) == 1:
+                all_hits.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
+                top_hits = all_hits[:max_hits]
+            else:
+                by_db: dict[str, list[dict[str, Any]]] = {t[0]: [] for t in targets}
+                for h in all_hits:
+                    by_db[h["target_db"]].append(h)
+                for hs in by_db.values():
+                    hs.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
+                top_hits = []
+                idx = 0
+                while len(top_hits) < max_hits:
+                    added = False
+                    for tname, _ in targets:
+                        hs = by_db[tname]
+                        if idx < len(hs):
+                            top_hits.append(hs[idx])
+                            added = True
+                            if len(top_hits) >= max_hits:
+                                break
+                    if not added:
+                        break
+                    idx += 1
+                top_hits.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
             return {
                 "query_mode": mode,
                 "resolved_from": resolved_from,

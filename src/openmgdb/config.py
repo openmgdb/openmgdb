@@ -16,14 +16,18 @@ class Settings:
     contigs_bgz: Path
     cds_bgz: Path
     mmseqs_proteins_db: Path
+    mmseqs_reps_db: Path
     foldseek_pdb_db: Path
     foldseek_afdb_sp_db: Path
     foldseek_bfvd_db: Path
     foldseek_cath50_db: Path
     foldseek_prostt5_dir: Path
+    cath50_superfamilies_path: Path
     search_threads: int
     blind_salt: str
     api_key: str | None
+    admin_token: str | None
+    strict_eval_only: bool = False
 
 
 def env(name: str, default: str | None = None) -> str | None:
@@ -52,12 +56,16 @@ def load_settings() -> Settings:
         contigs_bgz=db_dir / "contigs.fna.bgz",
         cds_bgz=db_dir / "cds.fna.bgz",
         mmseqs_proteins_db=db_dir / "mmseqs/proteins_db",
+        mmseqs_reps_db=db_dir / "mmseqs/reps_db",
         foldseek_pdb_db=data_dir / "structures/pdb",
         foldseek_afdb_sp_db=data_dir / "structures/afdb_sp",
         foldseek_bfvd_db=data_dir / "structures/bfvd",
         foldseek_cath50_db=data_dir / "structures/cath50",
         foldseek_prostt5_dir=data_dir / "structures/prostt5",
+        cath50_superfamilies_path=data_dir / "cath/cath50_superfamilies.tsv.gz",
         search_threads=int(env("SEARCH_THREADS", "16")),
         blind_salt=env("BLIND_SALT", "open-mgdb-blind-v1"),
         api_key=env("API_KEY") or None,
+        admin_token=env("ADMIN_TOKEN") or None,
+        strict_eval_only=((env("STRICT_EVAL_ONLY", "") or "").strip().lower() in ("1", "true", "yes")),
     )
