@@ -221,6 +221,8 @@ CLI commands (`openmgdb --help`):
 
 ## Running evals
 
+The official comparative genomics and structural biology discovery benchmark suite (`open-mgdb-hunt-v2`, spec `2.1.1`) and container-isolated Harbor harness live in [`openmgdb/evals`](https://github.com/openmgdb/evals). `openmgdb >= 0.5.2` adds exact cluster-purity/Pfam-count filters (`domain_pure_only`, `max_pfam_count`), target-domain sequence filtering with `cluster_domains`, per-database structural search saturation/twilight summaries (`per_db_summary`), blind-safe `genus_id`/`n_named_genera` metadata, and effective limit reporting.
+
 Pass optional per-run HTTP headers to `/mcp` to log traces, enforce budgets, and lock down data access:
 
 | Header | Values | Behavior |

@@ -766,3 +766,143 @@ def test_pull_from_r2_security_preflight_and_guards(tmp_path: Path):
         dest,
     )
     assert len(files) == 1 and len(syms) == 1
+
+
+def test_explore_clusters_v051_filters(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv('OPENMGDB_ROOT', str(tmp_path))
+    s = load_settings()
+    s.db_dir.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(s.duckdb_path))
+    con.execute("CREATE TABLE metadata (key VARCHAR, value VARCHAR)")
+    con.execute("INSERT INTO metadata VALUES ('db_version', 'test-v051'), ('stats_json', '{}')")
+    con.execute("""
+        CREATE TABLE clusters (
+            cluster_id VARCHAR, rep_protein_id VARCHAR, size INTEGER, n_genomes INTEGER, n_genera INTEGER,
+            n_domains INTEGER, domains VARCHAR, is_cross_domain BOOLEAN, has_pfam BOOLEAN, pfam_summary VARCHAR,
+            min_len INTEGER, median_len INTEGER, max_len INTEGER, dn_ds DOUBLE, dn_ds_pairs INTEGER,
+            mean_seq_id DOUBLE, max_rel_date VARCHAR, min_rel_date VARCHAR
+        )
+    """)
+    con.execute("CREATE TABLE pfam_hits (cluster_id VARCHAR, rep_protein_id VARCHAR, pfam_acc VARCHAR, pfam_name VARCHAR, pfam_desc VARCHAR, clan VARCHAR, qstart INTEGER, qend INTEGER, evalue DOUBLE, bits DOUBLE)")
+    con.execute("""
+        INSERT INTO clusters VALUES
+          ('MGC1', 'MGP1', 10, 8, 5, 1, 'Archaea', false, false, '', 200, 250, 300, 0.2, 5, 0.7, '2024-01-01', '2020-01-01'),
+          ('MGC2', 'MGP2', 12, 9, 6, 1, 'Archaea', false, true, 'PF00001:A', 200, 300, 350, 1.5, 5, 0.7, '2024-01-01', '2020-01-01'),
+          ('MGC3', 'MGP3', 15, 10, 7, 1, 'Archaea', false, true, 'PF00001:A; PF00002:B', 200, 400, 450, 0.1, 5, 0.7, '2024-01-01', '2020-01-01'),
+          ('MGC4', 'MGP4', 20, 15, 9, 2, 'Archaea,Bacteria', true, true, 'PF00001:A', 200, 350, 400, 0.25, 5, 0.7, '2024-01-01', '2020-01-01')
+    """)
+    con.execute("""
+        INSERT INTO pfam_hits VALUES
+          ('MGC2', 'MGP2', 'PF00001', 'A', 'A', '', 1, 100, 1e-10, 50.0),
+          ('MGC3', 'MGP3', 'PF00001', 'A', 'A', '', 1, 100, 1e-10, 50.0),
+          ('MGC3', 'MGP3', 'PF00002', 'B', 'B', '', 120, 220, 1e-10, 50.0),
+          ('MGC4', 'MGP4', 'PF00001', 'A', 'A', '', 1, 100, 1e-10, 50.0)
+    """)
+    con.close()
+
+    backend = OpenMGDBBackend(s)
+    r_pure = backend.explore_clusters(domain="Archaea", domain_pure_only=True, max_pfam_count=1, sort_by="dn_ds", blind_mode=True)
+    assert [c["cluster_id"] for c in r_pure["clusters"]] == ["MGC2", "MGC1"], r_pure
+    assert [c["pfam_count"] for c in r_pure["clusters"]] == [1, 0], r_pure
+
+    r_zero = backend.explore_clusters(domain_pure_only=True, max_pfam_count=0, blind_mode=True)
+    assert [c["cluster_id"] for c in r_zero["clusters"]] == ["MGC1"], r_zero
+
+    with pytest.raises(ValueError, match="target_domain"):
+        backend.search_sequence("MGP1", target_domain="InvalidDomain", blind_mode=True)
+
+
+def test_v052_observability(tmp_path, monkeypatch):
+    """Verify v0.5.2 blind genus_id salt separation/stability, named-genus parity, and effective caps."""
+    from openmgdb.backends import _is_named_genus
+    from openmgdb.telemetry import CACHE_SCHEMA_VERSION
+
+    assert CACHE_SCHEMA_VERSION >= 8
+    # Exact parity with open-mgdb-hunt-v2 H6 SQL named-genus predicate
+    assert _is_named_genus("Escherichia") is True
+    assert _is_named_genus("Methanocaldococcus") is True
+    assert _is_named_genus("Candidatus Methanoperedens") is True
+    assert _is_named_genus("Enterobacteriaceae") is False
+    assert _is_named_genus("Bacillales") is False
+    assert _is_named_genus("Type-A") is False
+    assert _is_named_genus("unknown") is False
+    assert _is_named_genus("unclassified") is False
+    assert _is_named_genus("") is False
+
+    monkeypatch.setenv("OPENMGDB_ROOT", str(tmp_path))
+    monkeypatch.setenv("OPENMGDB_BLIND_SALT", "unit-test-secret-salt-A")
+    db_dir = tmp_path / "db"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(db_dir / "open_mgdb.duckdb"))
+    con.execute("CREATE TABLE metadata (key VARCHAR, value VARCHAR)")
+    con.execute("INSERT INTO metadata VALUES ('db_version', 'test-v052')")
+    con.execute("""
+        CREATE TABLE genomes (
+            assembly_accession VARCHAR, domain VARCHAR, organism_name VARCHAR,
+            genus VARCHAR, taxid INTEGER, biosample VARCHAR, bioproject VARCHAR,
+            host VARCHAR, seq_rel_date VARCHAR, taxonomy VARCHAR
+        )
+    """)
+    con.execute("""
+        CREATE TABLE contigs (
+            contig_id VARCHAR, assembly_accession VARCHAR, description VARCHAR,
+            length INTEGER, gc_content DOUBLE, is_circular BOOLEAN
+        )
+    """)
+    con.execute("""
+        CREATE TABLE clusters (
+            cluster_id VARCHAR, rep_protein_id VARCHAR, size INTEGER,
+            n_genomes INTEGER, n_genera INTEGER, n_domains INTEGER,
+            domains VARCHAR, is_cross_domain BOOLEAN, has_pfam BOOLEAN,
+            pfam_summary VARCHAR, min_len INTEGER, median_len INTEGER,
+            max_len INTEGER, dn_ds DOUBLE, dn_ds_pairs INTEGER,
+            mean_seq_id DOUBLE, min_rel_date VARCHAR, max_rel_date VARCHAR
+        )
+    """)
+    con.execute("""
+        CREATE TABLE proteins (
+            protein_id VARCHAR, refseq_acc VARCHAR, contig_id VARCHAR,
+            assembly_accession VARCHAR, gene_index INTEGER, start_pos INTEGER,
+            end_pos INTEGER, strand VARCHAR, exon_count INTEGER, length_aa INTEGER,
+            product VARCHAR, locus_tag VARCHAR, cluster_id VARCHAR,
+            has_pfam BOOLEAN, pfam_summary VARCHAR, aa_seq VARCHAR, has_cds BOOLEAN
+        )
+    """)
+    con.execute("""
+        CREATE TABLE pfam_hits (
+            cluster_id VARCHAR, pfam_acc VARCHAR, pfam_name VARCHAR,
+            pfam_desc VARCHAR, clan VARCHAR, qstart INTEGER, qend INTEGER,
+            evalue DOUBLE, bits DOUBLE
+        )
+    """)
+    con.execute("INSERT INTO genomes VALUES ('G1','Archaea','Org1','Methanococcus',1,'','','','2024-01-01','Archaea'),('G2','Archaea','Org2','unclassified',2,'','','','2024-01-01','Archaea'),('G3','Archaea','Org3','Methanococcus',3,'','','','2024-01-01','Archaea')")
+    con.execute("INSERT INTO contigs VALUES ('C1','G1','d',5000,0.5,false),('C2','G2','d',5000,0.5,false),('C3','G3','d',5000,0.5,false)")
+    con.execute("INSERT INTO clusters VALUES ('MGC0000001','MGP00000001',3,3,2,1,'Archaea',false,false,'',100,120,140,0.2,1,0.7,'2024-01-01','2024-01-01')")
+    con.execute("INSERT INTO proteins VALUES ('MGP00000001','WP_1','C1','G1',0,1,300,'+',1,100,'hyp','L1','MGC0000001',false,'',repeat('M', 100),true),('MGP00000002','WP_2','C2','G2',0,1,300,'+',1,100,'hyp','L2','MGC0000001',false,'',repeat('M', 100),true),('MGP00000003','WP_3','C3','G3',0,1,300,'+',1,100,'hyp','L3','MGC0000001',false,'',repeat('M', 100),true)")
+    con.close()
+
+    backend_a = OpenMGDBBackend(load_settings())
+    exp = backend_a.explore_clusters(min_size=1, limit=500, blind_mode=True)
+    assert exp["effective_limit"] == 100
+    fam_a = backend_a.get_protein_family("MGC0000001", max_members=500, blind_mode=True)
+    assert fam_a["effective_max_members"] == 100
+    assert fam_a["n_genera"] == 2
+    assert fam_a["n_named_genera"] == 1
+    by_pid = {m["protein_id"]: m for m in fam_a["members"]}
+    assert by_pid["MGP00000001"]["genus_id"].startswith("GENUS_")
+    # Stability across same-genus members + no raw taxonomy leakage in blind mode
+    assert by_pid["MGP00000001"]["genus_id"] == by_pid["MGP00000003"]["genus_id"]
+    assert by_pid["MGP00000001"]["genus_id"] != by_pid["MGP00000002"]["genus_id"]
+    assert "Methanococcus" not in json.dumps(fam_a)
+    assert "organism_name" not in by_pid["MGP00000001"]
+    assert by_pid["MGP00000001"]["has_named_genus"] is True
+    assert by_pid["MGP00000002"]["has_named_genus"] is False
+    nh = backend_a.get_genomic_neighborhood("MGP00000001", window_genes=999, blind_mode=True)
+    assert nh["effective_window_genes"] == 30
+
+    # Salt separation: different OPENMGDB_BLIND_SALT must rotate genus_id
+    monkeypatch.setenv("OPENMGDB_BLIND_SALT", "unit-test-secret-salt-B")
+    backend_b = OpenMGDBBackend(load_settings())
+    fam_b = backend_b.get_protein_family("MGC0000001", max_members=500, blind_mode=True)
+    by_pid_b = {m["protein_id"]: m for m in fam_b["members"]}
+    assert by_pid_b["MGP00000001"]["genus_id"] != by_pid["MGP00000001"]["genus_id"]

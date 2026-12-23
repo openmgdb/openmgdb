@@ -396,9 +396,11 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
     # =========================================================================
 
     @mcp.tool()
-    def search_sequence(query: str, max_hits: int = 25, min_seq_id: float = 0.0, evalue: float = 1e-3, sensitivity: float = 5.7, representatives_only: bool = False, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local / Auto-Proxy Fallback] Fast local MMseqs2 search across openmgdb core (7.2M proteins / 5.0M reps), automatically falling back to EMBL-EBI HMMER (UniProtKB) when the local MMseqs2 index is not downloaded."""
-        args = {"query": query.strip(), "max_hits": max_hits, "min_seq_id": min_seq_id, "evalue": evalue, "sensitivity": sensitivity, "representatives_only": bool(representatives_only)}
+    def search_sequence(query: str, max_hits: int = 25, min_seq_id: float = 0.0, evalue: float = 1e-3, sensitivity: float = 5.7, representatives_only: bool = False, target_domain: Optional[str] = None, ctx: Context | None = None) -> dict[str, Any]:
+        """[Tier 0 Local / Auto-Proxy Fallback] Fast local MMseqs2 search across openmgdb core (all 7.2M proteins, or 5.0M cluster representatives when representatives_only=True), automatically falling back to EMBL-EBI HMMER (UniProtKB) when the local MMseqs2 index is not downloaded. Caps: max_hits <= 200. Optional target_domain filters local hits to Bacteria, Archaea, Viruses, or Eukaryota; each local hit includes cluster_domains and cluster metadata."""
+        args: dict[str, Any] = {"query": query.strip(), "max_hits": max_hits, "min_seq_id": min_seq_id, "evalue": evalue, "sensitivity": sensitivity, "representatives_only": bool(representatives_only)}
+        if target_domain is not None:
+            args["target_domain"] = target_domain
         target_db = backend.s.mmseqs_reps_db if representatives_only else backend.s.mmseqs_proteins_db
         local_ok = backend.s.duckdb_path.exists() and target_db.exists()
         return _dispatch(
@@ -413,7 +415,7 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
 
     @mcp.tool()
     def search_structure(query: str, query_type: str = "auto", target_db: str = "fast", max_hits: int = 25, evalue: float = 1e-3, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local / Auto-Proxy Fallback] Local Foldseek + ProstT5 3D search over PDB/AFDB-SP/CATH50/BFVD, automatically falling back to remote Foldseek (permissive DBs only: pdb100/afdb_swissprot/cath50/bfvd_v3) when local structure DBs are not downloaded."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Local Foldseek + ProstT5 3D search over PDB (CC0), AFDB/Swiss-Prot (CC BY 4.0), CATH50 (CC BY 4.0), and BFVD (CC BY 4.0), automatically falling back to remote Foldseek (permissive DBs only) when local structure DBs are not downloaded. target_db: 'fast' (pdb+afdb_sp+cath50), 'all' (+bfvd), or a single DB. Caps: max_hits <= 100. Returns cath_superfamily on cath50 hits and per_db_summary (total_hits, returned_hits, truncated, max_fident_top50) for every searched DB."""
         args = {"query": query.strip(), "query_type": query_type, "target_db": target_db, "max_hits": max_hits, "evalue": evalue}
         local_ok = _has_local_structure_db(target_db, args["query"])
         return _dispatch(
@@ -428,7 +430,7 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
 
     @mcp.tool()
     def get_genomic_neighborhood(protein_id: str, window_genes: int = 10, include_dna: bool = False, dna_flank_bp: int = 0, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local / Auto-Proxy Fallback] Inspect flanking genes, intergenic spacing, and optional raw DNA (<=64 kb). Uses local DuckDB+faidx when present, or NCBI IPG+nuccore live proxy fallback otherwise."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Inspect flanking genes, intergenic spacing, exon_count, Pfam/cluster stats (cluster_domains, dn_ds), and optional unspliced raw genomic DNA (include_dna=True, <=64 kb, dna_flank_bp <= 10000). Caps: window_genes <= 30 (genes on each side). Uses local DuckDB+faidx when present, or NCBI IPG+nuccore live proxy fallback otherwise."""
         args = {"protein_id": protein_id.strip(), "window_genes": window_genes, "include_dna": include_dna, "dna_flank_bp": dna_flank_bp}
         local_ok = backend.s.duckdb_path.exists() and (not include_dna or backend.s.contigs_bgz.exists())
         return _dispatch(
@@ -443,7 +445,7 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
 
     @mcp.tool()
     def get_protein_family(cluster_or_protein_id: str, max_members: int = 20, include_sequences: bool = False, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local / Auto-Proxy Fallback] Inspect a protein cluster/family. Uses local DuckDB clusters when present, or UniProt UniRef50 / InterPro live proxy fallback otherwise."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Inspect a protein cluster/family: size, domain breakdown, n_genera, n_named_genera, Pfam hits with coordinates/E-values, Nei-Gojobori dN/dS, and diverse members (representative first, then one per genus) with blind-safe genus_id, has_named_genus, and optional aa_seq (include_sequences=True). Caps: max_members <= 100. Uses local DuckDB clusters when present, or UniProt UniRef50 / InterPro live proxy fallback otherwise."""
         args = {"cluster_or_protein_id": cluster_or_protein_id.strip(), "max_members": max_members, "include_sequences": include_sequences}
         local_ok = backend.s.duckdb_path.exists()
         return _dispatch(
@@ -458,7 +460,7 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
 
     @mcp.tool()
     def get_protein_details(protein_id: str, include_cds: bool = False, ctx: Context | None = None) -> dict[str, Any]:
-        """[Tier 0 Local / Auto-Proxy Fallback] Retrieve full AA sequence, Pfam hits, and metadata. Uses local DuckDB when present, or UniProtKB / NCBI Entrez protein efetch live proxy fallback otherwise."""
+        """[Tier 0 Local / Auto-Proxy Fallback] Retrieve full AA sequence, exon_count, optional nucleotide CDS (include_cds=True), Pfam hits with coordinates/E-values, and genome/cluster metadata. Uses local DuckDB when present, or UniProtKB / NCBI Entrez protein efetch live proxy fallback otherwise."""
         args = {"protein_id": protein_id.strip(), "include_cds": include_cds}
         local_ok = backend.s.duckdb_path.exists()
         return _dispatch(
@@ -470,7 +472,6 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
             fallback_source_label="UniProtKB / NCBI Entrez efetch (live proxy fallback)",
             fallback_license_label="CC BY 4.0 / U.S. Gov PD",
         )
-
     @mcp.tool()
     def get_contig_dna(contig_id: str, start: int = 1, end: int = 64000, include_genes: bool = True, ctx: Context | None = None) -> dict[str, Any]:
         """[Tier 0 Local / Auto-Proxy Fallback] Fetch raw genomic DNA window (<=64 kb) plus overlapping CDS coordinates. Uses local bgzipped contigs when present, or NCBI nuccore efetch live proxy fallback otherwise."""
@@ -489,21 +490,26 @@ def create_server(settings: Optional[Settings] = None) -> tuple[MCPServer, OpenM
 
     @mcp.tool()
     def explore_clusters(
-        domain: Optional[str] = None, cross_domain_only: bool = False, unannotated_only: bool = False,
+        domain: Optional[str] = None, domain_pure_only: bool = False, cross_domain_only: bool = False,
+        unannotated_only: bool = False, max_pfam_count: Optional[int] = None,
         pfam_contains: Optional[str] = None, min_size: int = 5, max_size: Optional[int] = None,
         min_genera: int = 1, min_len: Optional[int] = None, max_len: Optional[int] = None,
         max_dn_ds: Optional[float] = None, min_dn_ds: Optional[float] = None,
         release_after: Optional[str] = None, release_before: Optional[str] = None,
         sort_by: str = "size", limit: int = 25, offset: int = 0, ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """[Tier 0 Local/Cached] Filter protein clusters for dark-matter families, cross-domain hits, or dN/dS anomalies."""
-        args = {
+        """[Tier 0 Local/Cached] Filter protein clusters by domain, domain_pure_only=True, cross_domain_only, unannotated_only, max_pfam_count, pfam_contains, min_size/max_size, min_genera, min_len/max_len, min_dn_ds/max_dn_ds, offset, and limit (<= 100). Each cluster includes exact pfam_count. sort_by: size, genera, dn_ds_asc, dn_ds_desc (or dn_ds), length_desc, cluster_id."""
+        args: dict[str, Any] = {
             "domain": domain, "cross_domain_only": cross_domain_only, "unannotated_only": unannotated_only,
             "pfam_contains": pfam_contains, "min_size": min_size, "max_size": max_size, "min_genera": min_genera,
             "min_len": min_len, "max_len": max_len, "max_dn_ds": max_dn_ds, "min_dn_ds": min_dn_ds,
             "release_after": release_after, "release_before": release_before, "sort_by": sort_by,
             "limit": limit, "offset": offset,
         }
+        if domain_pure_only:
+            args["domain_pure_only"] = True
+        if max_pfam_count is not None:
+            args["max_pfam_count"] = max_pfam_count
         return _dispatch(ctx, "explore_clusters", args, lambda b: backend.explore_clusters(**args, blind_mode=b),
                          source_label="openmgdb local DuckDB clusters (RefSeq + EukProt v3 TCS + Pfam-A)", license_label="U.S. Gov PD / CC0 / CC BY 4.0")
 

@@ -47,6 +47,21 @@ def validate_safe_id(val: str, field: str = "id") -> str:
     return s
 
 
+def _is_named_genus(genus: Optional[str]) -> bool:
+    """Match the canonical named-genus predicate used by open-mgdb-hunt-v2."""
+    g = (genus or "").strip()
+    if not g:
+        return False
+    gl = g.lower()
+    if gl in ("unknown", "unclassified"):
+        return False
+    if gl.startswith("type-"):
+        return False
+    if gl.endswith(("aceae", "ales")):
+        return False
+    return True
+
+
 def looks_like_protein_id(val: str) -> bool:
     """Distinguish protein/accession IDs from raw amino-acid sequences (including 15-80 AA peptides)."""
     s = (val or "").strip()
@@ -433,6 +448,7 @@ class OpenMGDBBackend:
                     "host": sanitize_text(rec["host"], 120),
                 }),
             },
+            "effective_window_genes": window_genes,
             "neighbor_count": len(neighbors),
             "neighbors": neighbors,
         }
@@ -643,6 +659,17 @@ class OpenMGDBBackend:
             [cdict["rep_protein_id"], cid, cdict["rep_protein_id"], max_members],
         ).fetchall()
 
+        named_genera_rows = con.execute(
+            """
+            SELECT DISTINCT g.genus
+            FROM proteins p
+            JOIN genomes g ON p.assembly_accession = g.assembly_accession
+            WHERE p.cluster_id = ?
+            """,
+            [cid],
+        ).fetchall()
+        n_named_genera = sum(1 for (g,) in named_genera_rows if _is_named_genus(g))
+
         members = []
         for r in mrows:
             m: dict[str, Any] = {
@@ -650,6 +677,8 @@ class OpenMGDBBackend:
                 "is_representative": r[0] == cdict["rep_protein_id"],
                 "contig_id": self._anon_id("CONTIG", r[2]) if blind_mode else r[2],
                 "assembly_accession": self._anon_id("GENOME", r[3]) if blind_mode else r[3],
+                "genus_id": self._anon_id("GENUS", r[9] or "") if blind_mode else sanitize_text(r[9], 100),
+                "has_named_genus": _is_named_genus(r[9]),
                 "gene_index": int(r[4]),
                 "length_aa": int(r[5]),
                 "domain": r[7],
@@ -673,6 +702,7 @@ class OpenMGDBBackend:
             "size": int(cdict["size"]),
             "n_genomes": int(cdict["n_genomes"]),
             "n_genera": int(cdict["n_genera"]),
+            "n_named_genera": int(n_named_genera),
             "n_domains": int(cdict["n_domains"]),
             "domains": cdict["domains"],
             "is_cross_domain": bool(cdict["is_cross_domain"]),
@@ -697,6 +727,7 @@ class OpenMGDBBackend:
                 "mean_seq_id": round(float(cdict["mean_seq_id"]), 4),
             },
             "domain_breakdown": domain_breakdown,
+            "effective_max_members": max_members,
             "members_returned": len(members),
             "members": members,
         }
@@ -708,8 +739,10 @@ class OpenMGDBBackend:
     def explore_clusters(
         self,
         domain: Optional[str] = None,
+        domain_pure_only: bool = False,
         cross_domain_only: bool = False,
         unannotated_only: bool = False,
+        max_pfam_count: Optional[int] = None,
         pfam_contains: Optional[str] = None,
         min_size: int = 5,
         max_size: Optional[int] = None,
@@ -733,12 +766,23 @@ class OpenMGDBBackend:
         if domain:
             if domain not in ("Bacteria", "Archaea", "Viruses", "Eukaryota"):
                 raise ValueError("domain must be one of Bacteria, Archaea, Viruses, Eukaryota")
-            where.append("contains(domains, ?)")
+            if domain_pure_only:
+                where.append("domains = ?")
+            else:
+                where.append("contains(domains, ?)")
             params.append(domain)
+        elif domain_pure_only:
+            where.append("n_domains = 1")
         if cross_domain_only:
             where.append("is_cross_domain = true")
         if unannotated_only:
             where.append("has_pfam = false")
+        if max_pfam_count is not None:
+            mp = int(max_pfam_count)
+            if mp < 0:
+                raise ValueError("max_pfam_count must be >= 0")
+            where.append("(SELECT COUNT(DISTINCT ph.pfam_acc) FROM pfam_hits ph WHERE ph.cluster_id = clusters.cluster_id) <= ?")
+            params.append(mp)
         if pfam_contains:
             where.append("lower(pfam_summary) LIKE ?")
             params.append(f"%{pfam_contains.strip().lower()[:60]}%")
@@ -770,6 +814,7 @@ class OpenMGDBBackend:
         order_map = {
             "size": "size DESC, cluster_id ASC",
             "genera": "n_genera DESC, size DESC, cluster_id ASC",
+            "dn_ds": "dn_ds DESC NULLS LAST, size DESC, cluster_id ASC",
             "dn_ds_asc": "dn_ds ASC NULLS LAST, size DESC, cluster_id ASC",
             "dn_ds_desc": "dn_ds DESC NULLS LAST, size DESC, cluster_id ASC",
             "length_desc": "median_len DESC, size DESC, cluster_id ASC",
@@ -795,6 +840,16 @@ class OpenMGDBBackend:
             params + [limit, offset],
         ).fetchall()
 
+        pfam_counts: dict[str, int] = {}
+        if rows:
+            cids = [r[0] for r in rows]
+            ph_pl = ",".join(["?"] * len(cids))
+            for cid, cnt in con.execute(
+                f"SELECT cluster_id, COUNT(DISTINCT pfam_acc) FROM pfam_hits WHERE cluster_id IN ({ph_pl}) GROUP BY cluster_id",
+                cids,
+            ).fetchall():
+                pfam_counts[cid] = int(cnt)
+
         clusters = []
         for r in rows:
             item = {
@@ -806,6 +861,7 @@ class OpenMGDBBackend:
                 "domains": r[5],
                 "is_cross_domain": bool(r[6]),
                 "has_pfam": bool(r[7]),
+                "pfam_count": pfam_counts.get(r[0], 0),
                 "pfam_summary": sanitize_text(r[8], 200),
                 "median_len": int(r[9]),
                 "dn_ds": r[10],
@@ -818,6 +874,7 @@ class OpenMGDBBackend:
 
         return {
             "total_matching_clusters": total,
+            "effective_limit": limit,
             "returned": len(clusters),
             "offset": offset,
             "clusters": clusters,
@@ -831,12 +888,17 @@ class OpenMGDBBackend:
         evalue: float = 1e-3,
         sensitivity: float = 5.7,
         representatives_only: bool = False,
+        target_domain: Optional[str] = None,
         blind_mode: bool = False,
     ) -> dict[str, Any]:
         max_hits = max(1, min(200, int(max_hits)))
         min_seq_id = max(0.0, min(1.0, float(min_seq_id)))
         evalue = max(1e-300, min(10.0, float(evalue)))
         sensitivity = max(1.0, min(7.5, float(sensitivity)))
+        if target_domain is not None:
+            target_domain = target_domain.strip() or None
+        if target_domain and target_domain not in ("Bacteria", "Archaea", "Viruses", "Eukaryota"):
+            raise ValueError("target_domain must be one of Bacteria, Archaea, Viruses, Eukaryota")
 
         q_clean = (query or "").strip()
         resolved_from = None
@@ -862,7 +924,10 @@ class OpenMGDBBackend:
             target_db = self.s.mmseqs_reps_db if representatives_only else self.s.mmseqs_proteins_db
             if not target_db.exists():
                 raise RuntimeError(f"MMseqs2 target database '{target_db.name}' is not built.")
-            max_seqs_cap = max(max_hits * 4, MMSEQS_REPS_MAX_SEQS) if representatives_only else max(max_hits * 2, 100)
+            if target_domain:
+                max_seqs_cap = max(max_hits * 15, 3000)
+            else:
+                max_seqs_cap = max(max_hits * 4, MMSEQS_REPS_MAX_SEQS) if representatives_only else max(max_hits * 2, 100)
             if not self.heavy_sem.acquire(timeout=self.s.heavy_wait_timeout_s):
                 raise TimeoutError("Server busy: heavy search concurrency queue timed out; retry shortly.")
             try:
@@ -903,28 +968,35 @@ class OpenMGDBBackend:
                             "evalue": float(parts[9]),
                             "bits": float(parts[10]),
                         })
-                        if len(raw_hits) >= max_hits:
+                        if not target_domain and len(raw_hits) >= max_hits:
+                            break
+                        if target_domain and len(raw_hits) >= max_seqs_cap:
                             break
 
             if not raw_hits:
-                return {"query_length_aa": len(aa), "resolved_from": resolved_from, "representatives_only": bool(representatives_only), "hit_count": 0, "hits": []}
+                res_empty: dict[str, Any] = {"query_length_aa": len(aa), "resolved_from": resolved_from, "representatives_only": bool(representatives_only), "effective_max_hits": max_hits, "hit_count": 0, "hits": []}
+                if target_domain:
+                    res_empty["target_domain"] = target_domain
+                return res_empty
 
             ids = [h["protein_id"] for h in raw_hits]
             placeholders = ",".join(["?"] * len(ids))
             con = self._con()
-            meta_rows = con.execute(
-                f"""
+            sql_meta = f"""
                 SELECT p.protein_id, p.refseq_acc, p.contig_id, p.assembly_accession, p.gene_index,
                        p.length_aa, p.product, p.cluster_id, p.has_pfam, p.pfam_summary,
                        c.size AS cluster_size, c.dn_ds,
-                       g.domain, g.organism_name, g.genus
+                       g.domain, g.organism_name, g.genus, c.domains AS cluster_domains
                 FROM proteins p
                 JOIN clusters c ON p.cluster_id = c.cluster_id
                 JOIN genomes g ON p.assembly_accession = g.assembly_accession
                 WHERE p.protein_id IN ({placeholders})
-                """,
-                ids,
-            ).fetchall()
+            """
+            sql_params: list[Any] = list(ids)
+            if target_domain:
+                sql_meta += " AND g.domain = ?"
+                sql_params.append(target_domain)
+            meta_rows = con.execute(sql_meta, sql_params).fetchall()
             meta_map = {r[0]: r for r in meta_rows}
 
             enriched = []
@@ -937,6 +1009,7 @@ class OpenMGDBBackend:
                     "length_aa": int(r[5]),
                     "cluster_id": r[7],
                     "cluster_size": int(r[10]),
+                    "cluster_domains": r[15],
                     "dn_ds": r[11],
                     "has_pfam": bool(r[8]),
                     "pfam_summary": sanitize_text(r[9], 180),
@@ -953,14 +1026,20 @@ class OpenMGDBBackend:
                         "genus": sanitize_text(r[14], 80),
                     })
                 enriched.append(item)
+                if len(enriched) >= max_hits:
+                    break
 
-            return {
+            res_ok: dict[str, Any] = {
                 "query_length_aa": len(aa),
                 "resolved_from": resolved_from,
                 "representatives_only": bool(representatives_only),
+                "effective_max_hits": max_hits,
                 "hit_count": len(enriched),
                 "hits": enriched,
             }
+            if target_domain:
+                res_ok["target_domain"] = target_domain
+            return res_ok
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -1125,15 +1204,15 @@ class OpenMGDBBackend:
 
             # Sort each DB internally by (-bits, evalue), then interleave across DBs when multiple DBs
             # are queried so domain-level DBs (e.g. cath50) are never starved by full-length DBs (e.g. afdb_sp).
+            by_db: dict[str, list[dict[str, Any]]] = {t[0]: [] for t in targets}
+            for h in all_hits:
+                by_db[h["target_db"]].append(h)
+            for hs in by_db.values():
+                hs.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
+
             if len(targets) == 1:
-                all_hits.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
-                top_hits = all_hits[:max_hits]
+                top_hits = by_db[targets[0][0]][:max_hits]
             else:
-                by_db: dict[str, list[dict[str, Any]]] = {t[0]: [] for t in targets}
-                for h in all_hits:
-                    by_db[h["target_db"]].append(h)
-                for hs in by_db.values():
-                    hs.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
                 top_hits = []
                 idx = 0
                 while len(top_hits) < max_hits:
@@ -1149,10 +1228,23 @@ class OpenMGDBBackend:
                         break
                     idx += 1
                 top_hits.sort(key=lambda h: (-h["bits"], h["evalue"], h["target_id"]))
+
+            per_db_summary = {}
+            for tname, _ in targets:
+                hs = by_db[tname]
+                ret_n = sum(1 for h in top_hits if h["target_db"] == tname)
+                per_db_summary[tname] = {
+                    "total_hits": len(hs),
+                    "returned_hits": ret_n,
+                    "truncated": len(hs) > ret_n,
+                    "max_fident_top50": max((h["fident"] for h in hs[:50]), default=0.0),
+                }
             return {
                 "query_mode": mode,
                 "resolved_from": resolved_from,
                 "searched_dbs": [t[0] for t in targets],
+                "effective_max_hits": max_hits,
+                "per_db_summary": per_db_summary,
                 "hit_count": len(top_hits),
                 "hits": top_hits,
             }

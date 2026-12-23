@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openmgdb"
-version = "0.5.0"
+version = "0.5.2"
 description = "Self-hostable, license-tiered bioinformatics database and MCP server"
 readme = "README.md"
 license = { text = "LicenseRef-MITNC-1.0" }
